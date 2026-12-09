@@ -38,7 +38,8 @@ Every `poll_seconds` the bot:
 
 1. Asks GitLab for MRs opened since its last poll, looking back 15 minutes further so a late MR
    isn't missed.
-2. Skips drafts, MRs with an opt-out label (`no-wheel`) and MRs opened by GitLab bots.
+2. Skips drafts, MRs with an opt-out label (`no-wheel`), MRs opened by GitLab bots, and MRs
+   opened more than a day ago, which are the weekly backlog spin's job.
 3. Leaves out the author and anyone already reviewing, then fills each slot in order. The last
    couple of winners sit out while anyone else fits. A slot nobody fits goes to anyone else on the
    wheel ("maintainer, as fallback") unless `fallback = false`.

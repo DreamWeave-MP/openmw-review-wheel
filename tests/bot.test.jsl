@@ -92,6 +92,21 @@ suite.describe('a new MR', function()
     expect(has(text, 'wheel_mrs_skipped_total{reason="label"} 1')).toBe(true)
   end)
 
+  suite.it('never spins for an MR older than a day, even with the cursor rewound', function()
+    local w = world.new()
+    w.state.cursor = state.parseTime '2024-01-01T00:00:00Z' :: number
+    world.addMr(w.gl, 3919, '2024-04-27T20:30:31Z')
+    world.addMr(w.gl, 30, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 3919, 30 }
+    w.bot:tick()
+    expect(#w.gl.mrs[3919].reviewers).toBe(0)
+    expect(#w.dc.posts).toBe(1)
+    expect(has(metrics.render(w.metrics), 'wheel_mrs_skipped_total{reason="too_old"} 1')).toBe(true)
+    w.bot:tick()
+    expect(#w.gl.mrs[3919].reviewers).toBe(0)
+    expect(#w.dc.posts).toBe(1)
+  end)
+
   suite.it('retries a transient GitLab failure without moving the cursor past it', function()
     local w = world.new()
     world.addMr(w.gl, 30, '2026-12-09T09:05:00Z')

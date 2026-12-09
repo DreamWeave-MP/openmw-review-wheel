@@ -39,6 +39,7 @@ export type Bot = {
 local M = {}
 
 M.OverlapSeconds = 15 * 60
+M.MaxNewAgeSeconds = 24 * 60 * 60
 M.MaxAttempts = 3
 
 local function skipReason(cfg: config.Config, mr: gitlab.MergeRequest): string?
@@ -167,7 +168,7 @@ local function tick(bot: Bot)
     for _, mr in list do
       local created = state.parseTime(mr.createdAt)
       if created and created >= since and not s.seen[mr.iid] then
-        local reason = skipReason(deps.config, mr)
+        local reason = if created < deps.now() - M.MaxNewAgeSeconds then 'too_old' else skipReason(deps.config, mr)
         local outcome: 'done' | 'retry' = 'done'
         if reason then
           metrics.inc(m, 'wheel_mrs_skipped_total', { reason = reason })
