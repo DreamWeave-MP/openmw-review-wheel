@@ -1,0 +1,48 @@
+--!strict
+local http = require '@jess/http'
+local json = require '@jess/json'
+local net = require '@jess/net'
+
+local port = tonumber((...)) or 8899
+local opened = os.date('!%Y-%m-%dT%H:%M:%SZ', os.time() + 5)
+local polls = 0
+local reviewers: { any } = {}
+local names = { [1] = 'alice', [2] = 'bob' }
+
+local function mr(iid: number, created: string): { [string]: any }
+  return { iid = iid, title = 'Make no mistakes', web_url = `http://x/{iid}`, created_at = created, updated_at = created,
+    state = 'opened', draft = false, labels = {}, author = { id = 51, username = 'author', bot = false }, reviewers = reviewers }
+end
+
+net.run(function()
+  local server = http.serve {
+    address = `127.0.0.1:{port}`,
+    handler = function(request)
+      local path, method = request.path, request.method
+      local body = buffer.tostring(request.body)
+      if method ~= 'GET' then print(`{method} {path} {body}`) end
+      if path:match '/merge_requests$' and method == 'GET' then
+        polls += 1
+        return { json = if polls > 1 then { mr(5749, opened) } else {} }
+      elseif path:match '/merge_requests/%d+$' and method == 'PUT' then
+        reviewers = {}
+        for _, id in (json.decode(body) :: any).reviewer_ids do table.insert(reviewers, { id = id, username = names[id] }) end
+        return { json = mr(5749, opened) }
+      elseif path:match '/members/all/1$' then
+        return { json = { id = 1, access_level = 40 } }
+      elseif path:match '/members/all/2$' then
+        return { json = { id = 2, access_level = 30 } }
+      elseif path:match '^/discord/guilds/1/members/' then
+        return { json = { roles = { '900' } } }
+      elseif path == '/discord/oauth2/applications/@me' then
+        return { json = { id = '77' } }
+      elseif path:match '^/api/v4/projects/[^/]+$' then
+        return { json = { id = 7107382 } }
+      end
+      return { status = if method == 'POST' then 201 else 200, json = { id = '1' } }
+    end,
+  }
+  assert(server, 'could not listen')
+  print(`fake services on {server.address}`)
+  while net.sleep(1000) do end
+end)

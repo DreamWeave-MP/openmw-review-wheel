@@ -1,0 +1,37 @@
+--!strict
+local gitlab = require '../src/gitlab'
+local http = require '../src/http'
+local state = require '../src/state'
+
+local project = (...) or 'OpenMW/openmw'
+local client = gitlab.new(http.live(), 'https://gitlab.com', project, '')
+local now = os.time()
+local failures = 0
+local function check(what: string, ok: boolean, detail: string?)
+  print(`{if ok then 'ok  ' else 'FAIL'} {what}{if detail then `: {detail}` else ''}`)
+  if not ok then failures += 1 end
+end
+
+local fresh, err = client:listOpenedSince(state.formatTime(now - 30 * 86400))
+check('list MRs opened in the last 30 days', fresh ~= nil, if fresh then `{#fresh} MRs` else err)
+local stale, staleErr = client:listStale(state.formatTime(now - 30 * 86400), 300)
+check('list open MRs untouched for 30 days', stale ~= nil, if stale then `{#stale} MRs` else staleErr)
+
+local sample = (fresh and fresh[1]) or (stale and stale[1])
+if sample then
+  check('MR fields parse', sample.iid > 0 and sample.url ~= '' and state.parseTime(sample.createdAt) ~= nil
+    and state.parseTime(sample.updatedAt) ~= nil and sample.state == 'opened')
+  local again, getErr = client:getMergeRequest(sample.iid)
+  check('fetch one MR by number', again ~= nil and again.iid == sample.iid, getErr)
+  if sample.author then
+    local id, name, userErr = client:user(sample.author)
+    check('look up a user by username', id ~= nil and name ~= nil, userErr)
+  end
+end
+local _, _, missingErr = client:user('no-such-user-' .. tostring(now))
+check('an unknown user is unknownUser', missingErr == 'unknownUser', missingErr)
+local _, levelErr = client:accessLevel(1)
+check('membership needs the token (expect status:401 anonymously)', levelErr == 'status:401', levelErr)
+
+print(if failures == 0 then 'all checks passed' else `{failures} checks failed`)
+return if failures == 0 then 0 else 1
