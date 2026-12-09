@@ -1,0 +1,236 @@
+--!strict
+local config = require './config'
+local gitlab = require './gitlab'
+local http = require './http'
+
+type Reviewer = config.Reviewer
+
+export type Sleep = (milliseconds: number) -> ()
+
+export type Member = { roles: { string } }
+
+export type Client = {
+  createMessage: (self: Client, channelId: string, payload: { [string]: unknown }) -> (boolean, string?),
+  getMember: (self: Client, guildId: string, userId: string) -> (Member?, string?),
+  setRole: (self: Client, guildId: string, userId: string, roleId: string, on: boolean) -> (boolean, string?),
+  applicationId: (self: Client) -> (string?, string?),
+  registerCommands: (self: Client, applicationId: string, guildId: string, commands: { unknown }) -> (boolean, string?),
+  respond: (self: Client, interactionId: string, token: string, payload: { [string]: unknown }) -> (boolean, string?),
+  editResponse: (self: Client, applicationId: string, token: string, payload: { [string]: unknown }) -> (boolean, string?),
+}
+
+local M = {}
+
+M.MaxRetryAfterSeconds = 60
+M.MaxAttempts = 3
+
+local function retryAfter(response: http.Response): number?
+  local body = http.decode(response)
+  local after: number? = nil
+  if type(body) == 'table' then after = tonumber((body :: { [string]: unknown }).retry_after :: any) end
+  after = after or tonumber(response.headers['retry-after'] or '') or 1
+  if after ~= after or (after :: number) < 0 then after = 1 end
+  if (after :: number) > M.MaxRetryAfterSeconds then return nil end
+  return after
+end
+
+local function send(transport: http.Transport, sleep: Sleep, request: http.Request): (http.Response?, string?)
+  local last = 'exhausted'
+  for _ = 1, M.MaxAttempts do
+    local response, err = transport(request)
+    if not response then
+      last = err or 'network:unknown'
+      sleep(1000)
+    elseif response.status == 429 then
+      local after = retryAfter(response)
+      if not after then return nil, 'status:429' end
+      last = 'status:429'
+      sleep(math.ceil(after * 1000))
+    elseif response.status >= 500 then
+      last = `status:{response.status}`
+      sleep(2000)
+    else
+      local bad = http.statusError(response)
+      if bad then return nil, bad end
+      return response, nil
+    end
+  end
+  return nil, last
+end
+
+function M.client(transport: http.Transport, apiBase: string, token: string, sleep: Sleep): Client
+  local auth = { authorization = `Bot {token}` }
+  local client = {} :: Client
+
+  local function call(method: string, path: string, body: unknown?, withAuth: boolean?): (http.Response?, string?)
+    return send(transport, sleep, {
+      method = method,
+      url = `{apiBase}{path}`,
+      headers = if withAuth == false then nil else auth,
+      json = body,
+    })
+  end
+
+  function client.createMessage(_self, channelId, payload)
+    local body = table.clone(payload)
+    if body.nonce then body.enforce_nonce = true end
+    local response, err = call('POST', `/channels/{channelId}/messages`, body)
+    return response ~= nil, err
+  end
+
+  function client.getMember(_self, guildId, userId)
+    local response, err = call('GET', `/guilds/{guildId}/members/{userId}`)
+    if not response then
+      if err == 'status:404' then return nil, 'unknownMember' end
+      return nil, err
+    end
+    local doc = http.decode(response)
+    local roles: { string } = {}
+    if type(doc) == 'table' and type((doc :: any).roles) == 'table' then
+      for _, r in (doc :: any).roles :: { unknown } do
+        if type(r) == 'string' then table.insert(roles, r) end
+      end
+    end
+    return { roles = roles }, nil
+  end
+
+  function client.setRole(_self, guildId, userId, roleId, on)
+    local response, err = call(if on then 'PUT' else 'DELETE', `/guilds/{guildId}/members/{userId}/roles/{roleId}`)
+    return response ~= nil, err
+  end
+
+  function client.applicationId(_self)
+    local response, err = call('GET', '/oauth2/applications/@me')
+    if not response then return nil, err end
+    local doc = http.decode(response)
+    local id = if type(doc) == 'table' then (doc :: any).id else nil
+    if type(id) ~= 'string' then return nil, 'decode' end
+    return id, nil
+  end
+
+  function client.registerCommands(_self, applicationId, guildId, commands)
+    local response, err = call('PUT', `/applications/{applicationId}/guilds/{guildId}/commands`, commands)
+    return response ~= nil, err
+  end
+
+  function client.respond(_self, interactionId, interactionToken, payload)
+    local response, err = call('POST', `/interactions/{interactionId}/{interactionToken}/callback`, payload, false)
+    return response ~= nil, err
+  end
+
+  function client.editResponse(_self, applicationId, interactionToken, payload)
+    local body = table.clone(payload)
+    body.allowed_mentions = body.allowed_mentions or { parse = {} }
+    local response, err = call('PATCH', `/webhooks/{applicationId}/{interactionToken}/messages/@original`, body, false)
+    return response ~= nil, err
+  end
+
+  return client
+end
+
+local Flavour = {
+  'The wheel creaks, the wheel turns, the wheel has chosen',
+  'Round and round it goes, and where it stops, a reviewer knows:',
+  'By the Nine Divines and a cheap plastic spinner, this one goes to',
+  'The wheel has spoken. Sharpen your iron dagger,',
+  'Clack clack clack clack... clack. It lands on',
+}
+M.flavours = #Flavour
+
+export type SpinKind = 'new' | 'backlog' | 'respin'
+
+function M.escapeTitle(title: string): string
+  local t = title:gsub('[%c]', ' ')
+  if #t > 180 then t = t:sub(1, 177) .. '...' end
+  t = t:gsub('([%[%]%(%)%*_~`|>\\])', '\\%1')
+  t = t:gsub('@', '@\u{200B}')
+  t = t:gsub('<', '<\u{200B}')
+  return t
+end
+
+function M.declineId(iid: number, declined: { number }): string
+  local id = `wheel:decline:{iid}:`
+  local parts: { string } = {}
+  for i = #declined, 1, -1 do
+    local candidate = `{declined[i]}`
+    if #id + #table.concat(parts, '.') + #candidate + 1 > 100 then break end
+    table.insert(parts, 1, candidate)
+  end
+  return id .. table.concat(parts, '.')
+end
+
+function M.parseDeclineId(customId: string): (number?, { number })
+  local iid, rest = customId:match '^wheel:decline:(%d+):([%d%.]*)$'
+  local declined: { number } = {}
+  if not iid then return nil, declined end
+  for part in (rest :: string):gmatch '%d+' do table.insert(declined, tonumber(part) :: number) end
+  return tonumber(iid), declined
+end
+
+export type SpinMessage = {
+  mr: gitlab.MergeRequest,
+  picked: { Reviewer },
+  slots: { string },
+  eligible: number,
+  flavour: number,
+  kind: SpinKind,
+  declined: { number }?,
+  waitedDays: number?,
+}
+
+function M.message(spin: SpinMessage): { [string]: unknown }
+  local names, pings = {}, {}
+  for i, r in spin.picked do
+    local slot = spin.slots[i]
+    table.insert(names, if slot then `<@{r.discord}> ({slot})` else `<@{r.discord}>`)
+    table.insert(pings, r.discord)
+  end
+  local flavour = Flavour[((spin.flavour - 1) % #Flavour) + 1]
+  local head = if spin.kind == 'backlog' then `🎡 **Backlog wheel**: this one has waited {spin.waitedDays or '?'} days`
+    elseif spin.kind == 'respin' then '🎡 **Review wheel**: passed on, so it spins again'
+    else '🎡 **Review wheel**'
+  local mr = spin.mr
+  return {
+    content = `{head} ({spin.eligible} on the wheel)\n`
+      .. `{flavour} {table.concat(names, ' and ')}!\n`
+      .. `[!{mr.iid} {M.escapeTitle(mr.title)}](<{mr.url}>)`,
+    allowed_mentions = { parse = {}, users = pings },
+    nonce = (`w{mr.iid}{spin.kind:sub(1, 1)}{#(spin.declined or {})}x{spin.flavour}`):sub(1, 25),
+    components = {
+      {
+        type = 1,
+        components = {
+          { type = 2, style = 2, label = "Can't review it: spin again", custom_id = M.declineId(mr.iid, spin.declined or {}) },
+        },
+      },
+    },
+  }
+end
+
+function M.gitlabNote(picked: { Reviewer }, kind: SpinKind, passedBy: string?): string
+  local names = {}
+  for _, r in picked do table.insert(names, `@{r.gitlab}`) end
+  local lead = if kind == 'respin' and passedBy then `@{passedBy} passed, so the wheel spun again. It landed on `
+    elseif kind == 'backlog' then 'This MR has been waiting a while, so the backlog wheel landed on '
+    else 'The review wheel landed on '
+  return `:ferris_wheel: {lead}{table.concat(names, ' and ')}. `
+    .. "Have a look when you can. If you can't, use the button on the wheel's Discord post to pass it on."
+end
+
+function M.commands(selfService: boolean): { unknown }
+  local sub: { unknown } = {
+    { type = 1, name = 'link', description = 'Link your GitLab account so the wheel can assign you',
+      options = { { type = 3, name = 'gitlab', description = 'Your GitLab username', required = true, max_length = 255 } } },
+    { type = 1, name = 'unlink', description = 'Forget your GitLab link (erases everything the wheel knows about you)' },
+    { type = 1, name = 'status', description = 'See your link and whether you are on the wheel' },
+  }
+  if selfService then
+    table.insert(sub, { type = 1, name = 'join', description = 'Take the reviewer role and go on the wheel' })
+    table.insert(sub, { type = 1, name = 'leave', description = 'Drop the reviewer role and come off the wheel' })
+  end
+  return {
+    { name = 'wheel', type = 1, description = 'The OpenMW review wheel', contexts = { 0 }, options = sub },
+  }
+end
+
+return M
