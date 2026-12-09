@@ -1,0 +1,235 @@
+--!strict
+local toml = require '@jess/data/toml'
+
+export type Reviewer = {
+  gitlab: string,
+  gitlabId: number,
+  discord: string,
+  accessLevel: number,
+}
+
+export type Slot = { name: string, minAccess: number, maxAccess: number }
+
+export type Config = {
+  gitlab: {
+    baseUrl: string,
+    project: string,
+    tokenEnv: string,
+    pollSeconds: number,
+    skipDrafts: boolean,
+    skipLabels: { string },
+    comment: boolean,
+    skipBots: boolean,
+  },
+  discord: {
+    botTokenEnv: string,
+    guildId: string,
+    channelId: string,
+    roleId: string,
+    selfService: boolean,
+    apiBase: string,
+    gatewayUrl: string,
+  },
+  wheel: {
+    slots: { Slot },
+    fallback: boolean,
+    avoidRecent: number,
+  },
+  backlog: {
+    enabled: boolean,
+    weekday: number,
+    minute: number,
+    staleDays: number,
+    count: number,
+    onlyUnreviewed: boolean,
+  },
+  metrics: {
+    listen: string?,
+  },
+  paths: {
+    state: string,
+    links: string,
+  },
+}
+
+local M = {}
+
+local function fail(where: string, message: string): never
+  error(`config: {where}: {message}`, 0)
+end
+
+local function str(t: { [string]: unknown }, key: string, where: string, default: string?): string
+  local v = t[key]
+  if v == nil then
+    if default ~= nil then return default end
+    return fail(where, `'{key}' is required`)
+  end
+  if type(v) ~= 'string' or v == '' then return fail(where, `'{key}' must be a non-empty string`) end
+  return v
+end
+
+local function optstr(t: { [string]: unknown }, key: string, where: string): string?
+  if t[key] == nil then return nil end
+  return str(t, key, where)
+end
+
+local function bool(t: { [string]: unknown }, key: string, where: string, default: boolean): boolean
+  local v = t[key]
+  if v == nil then return default end
+  if type(v) ~= 'boolean' then return fail(where, `'{key}' must be true or false`) end
+  return v
+end
+
+local function int(t: { [string]: unknown }, key: string, where: string, default: number, low: number, high: number): number
+  local v = t[key]
+  if v == nil then return default end
+  if type(v) ~= 'number' or v ~= math.floor(v) or v < low or v > high then
+    return fail(where, `'{key}' must be a whole number from {low} to {high}`)
+  end
+  return v
+end
+
+local function strlist(t: { [string]: unknown }, key: string, where: string): { string }
+  local v = t[key]
+  if v == nil then return {} end
+  if type(v) ~= 'table' then return fail(where, `'{key}' must be a list of strings`) end
+  local out = {}
+  for i, item in v :: { unknown } do
+    if type(item) ~= 'string' then return fail(where, `'{key}'[{i}] must be a string`) end
+    table.insert(out, item)
+  end
+  return out
+end
+
+local function section(doc: { [string]: unknown }, key: string): { [string]: unknown }
+  local v = doc[key]
+  if v == nil then return {} end
+  if type(v) ~= 'table' then return fail(key, 'must be a table') end
+  return v :: { [string]: unknown }
+end
+
+local function knownKeys(t: { [string]: unknown }, where: string, keys: { string })
+  for k in t do
+    if not table.find(keys, k) then fail(where, `unknown key '{k}' (expected one of {table.concat(keys, ', ')})`) end
+  end
+end
+
+local AccessLevels: { [string]: number } = {
+  none = 0, guest = 10, planner = 15, reporter = 20, developer = 30, maintainer = 40, owner = 50,
+}
+M.AccessLevels = AccessLevels
+
+local function slots(w: { [string]: unknown }): { Slot }
+  local raw = w.slot
+  if raw == nil then
+    return {
+      { name = 'maintainer', minAccess = 40, maxAccess = 50 },
+      { name = 'developer', minAccess = 30, maxAccess = 39 },
+    }
+  end
+  if type(raw) ~= 'table' or #(raw :: { unknown }) == 0 then fail('wheel', "'slot' must be one or more [[wheel.slot]] tables") end
+  if #(raw :: { unknown }) > 5 then fail('wheel', 'at most 5 slots') end
+  local out: { Slot } = {}
+  for i, entry in raw :: { unknown } do
+    local where = `wheel.slot #{i}`
+    if type(entry) ~= 'table' then fail(where, 'must be a table') end
+    local t = entry :: { [string]: unknown }
+    knownKeys(t, where, { 'name', 'min_access', 'max_access' })
+    local function level(key: string, default: string): number
+      local name = str(t, key, where, default):lower()
+      local n = AccessLevels[name]
+      if not n then fail(where, `'{key}' must be one of none, guest, planner, reporter, developer, maintainer, owner`) end
+      return n
+    end
+    local minAccess, maxAccess = level('min_access', 'none'), level('max_access', 'owner')
+    if maxAccess < 50 then
+      local nextUp = 50
+      for _, n in AccessLevels do
+        if n > maxAccess and n < nextUp then nextUp = n end
+      end
+      maxAccess = nextUp - 1
+    end
+    if minAccess > maxAccess then fail(where, "'min_access' is above 'max_access'") end
+    table.insert(out, { name = str(t, 'name', where), minAccess = minAccess, maxAccess = maxAccess })
+  end
+  return out
+end
+
+function M.parse(text: string): Config
+  local ok, decoded = pcall(function(): unknown return (toml.decode(text)) end)
+  if not ok then fail('wheel.toml', `not valid TOML: {decoded}`) end
+  local doc = decoded :: { [string]: unknown }
+  knownKeys(doc, 'wheel.toml', { 'gitlab', 'discord', 'wheel', 'backlog', 'metrics', 'paths' })
+
+  local g = section(doc, 'gitlab')
+  knownKeys(g, 'gitlab', { 'base_url', 'project', 'token_env', 'poll_seconds', 'skip_drafts', 'skip_labels', 'comment', 'skip_bots' })
+  local d = section(doc, 'discord')
+  knownKeys(d, 'discord', { 'bot_token_env', 'guild_id', 'channel_id', 'role_id', 'self_service', 'api_base', 'gateway_url' })
+  local w = section(doc, 'wheel')
+  knownKeys(w, 'wheel', { 'slot', 'fallback', 'avoid_recent' })
+  local bl = section(doc, 'backlog')
+  knownKeys(bl, 'backlog', { 'enabled', 'weekday', 'time', 'stale_days', 'count', 'only_unreviewed' })
+  local m = section(doc, 'metrics')
+  knownKeys(m, 'metrics', { 'listen' })
+  local p = section(doc, 'paths')
+  knownKeys(p, 'paths', { 'state', 'links' })
+
+  local baseUrl = str(g, 'base_url', 'gitlab', 'https://gitlab.com')
+  if not baseUrl:match '^https?://' then fail('gitlab', "'base_url' must start with https:// or http://") end
+  baseUrl = baseUrl:gsub('/+$', '')
+
+  local function snowflake(key: string): string
+    local v = str(d, key, 'discord')
+    if not v:match '^%d+$' then fail('discord', `'{key}' must be a Discord id (digits; Developer Mode > Copy ID)`) end
+    return v
+  end
+
+  local weekdayName = str(bl, 'weekday', 'backlog', 'monday'):lower()
+  local weekday = table.find({ 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday' }, weekdayName)
+  if not weekday then fail('backlog', "'weekday' must be a day name, like \"monday\"") end
+  local hh, mm = str(bl, 'time', 'backlog', '16:00'):match '^(%d%d?):(%d%d)$'
+  local hour, minute = tonumber(hh), tonumber(mm)
+  if not hour or not minute or hour > 23 or minute > 59 then fail('backlog', "'time' must be HH:MM in UTC, like \"16:00\"") end
+
+  return {
+    gitlab = {
+      baseUrl = baseUrl,
+      project = str(g, 'project', 'gitlab'),
+      tokenEnv = str(g, 'token_env', 'gitlab', 'WHEEL_GITLAB_TOKEN'),
+      pollSeconds = int(g, 'poll_seconds', 'gitlab', 300, 30, 86400),
+      skipDrafts = bool(g, 'skip_drafts', 'gitlab', true),
+      skipLabels = strlist(g, 'skip_labels', 'gitlab'),
+      comment = bool(g, 'comment', 'gitlab', true),
+      skipBots = bool(g, 'skip_bots', 'gitlab', true),
+    },
+    discord = {
+      botTokenEnv = str(d, 'bot_token_env', 'discord', 'WHEEL_DISCORD_TOKEN'),
+      guildId = snowflake 'guild_id',
+      channelId = snowflake 'channel_id',
+      roleId = snowflake 'role_id',
+      selfService = bool(d, 'self_service', 'discord', true),
+      apiBase = (str(d, 'api_base', 'discord', 'https://discord.com/api/v10'):gsub('/+$', '')),
+      gatewayUrl = str(d, 'gateway_url', 'discord', 'wss://gateway.discord.gg'),
+    },
+    wheel = {
+      slots = slots(w),
+      fallback = bool(w, 'fallback', 'wheel', true),
+      avoidRecent = int(w, 'avoid_recent', 'wheel', 2, 0, 50),
+    },
+    backlog = {
+      enabled = bool(bl, 'enabled', 'backlog', true),
+      weekday = weekday :: number,
+      minute = (hour :: number) * 60 + (minute :: number),
+      staleDays = int(bl, 'stale_days', 'backlog', 30, 1, 3650),
+      count = int(bl, 'count', 'backlog', 3, 1, 20),
+      onlyUnreviewed = bool(bl, 'only_unreviewed', 'backlog', true),
+    },
+    metrics = { listen = optstr(m, 'listen', 'metrics') },
+    paths = {
+      state = str(p, 'state', 'paths', 'state/wheel-state.json'),
+      links = str(p, 'links', 'paths', 'state/links.json'),
+    },
+  }
+end
+
+return M

@@ -1,0 +1,44 @@
+[gitlab]
+base_url = "https://gitlab.com"
+project = "OpenMW/openmw"
+token_env = "WHEEL_GITLAB_TOKEN"
+poll_seconds = 300
+skip_drafts = true
+skip_labels = ["no-wheel"]
+skip_bots = true
+comment = true
+
+[discord]
+bot_token_env = "WHEEL_DISCORD_TOKEN"
+guild_id = "000000000000000000"
+channel_id = "000000000000000000"
+role_id = "000000000000000000"
+self_service = true
+
+[[wheel.slot]]
+name = "maintainer"
+min_access = "maintainer"
+
+[[wheel.slot]]
+name = "developer"
+min_access = "developer"
+max_access = "developer"
+
+[wheel]
+fallback = true
+avoid_recent = 2
+
+[backlog]
+enabled = true
+weekday = "monday"
+time = "16:00"
+stale_days = 30
+count = 3
+only_unreviewed = true
+
+[metrics]
+listen = "127.0.0.1:9464"
+
+[paths]
+state = "state/wheel-state.json"
+links = "state/links.json"

@@ -1,0 +1,5 @@
+.jess/
+dist/
+state/
+*.jpk
+*.jsw

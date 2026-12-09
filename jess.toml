@@ -1,0 +1,8 @@
+manifest_version = 1
+
+[package]
+id = "org.dreamweave.openmw-review-wheel"
+version = "0.1.0"
+jess_api = "1"
+include = ["src", "examples", "LICENSE"]
+tests = []
