@@ -1,0 +1,32 @@
+[Unit]
+Description=OpenMW merge request review wheel
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=openmw-review-wheel
+LoadCredential=gitlab-token:/etc/openmw-review-wheel/credentials/gitlab-token
+LoadCredential=discord-token:/etc/openmw-review-wheel/credentials/discord-token
+Environment=WHEEL_GITLAB_TOKEN_FILE=%d/gitlab-token
+Environment=WHEEL_DISCORD_TOKEN_FILE=%d/discord-token
+ExecStart=/usr/local/bin/openmw-review-wheel --config /etc/openmw-review-wheel/wheel.toml
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target
