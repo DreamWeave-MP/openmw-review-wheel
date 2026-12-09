@@ -1,0 +1,115 @@
+--!strict
+
+export type Metrics = {
+  counters: { [string]: number },
+  gauges: { [string]: number },
+  startedAt: number,
+  lastPollOk: number?,
+  pollSeconds: number,
+}
+
+local M = {}
+
+local Help: { [string]: string } = {
+  wheel_polls_total = 'GitLab polls attempted.',
+  wheel_poll_errors_total = 'GitLab polls that failed, by error kind.',
+  wheel_mrs_seen_total = 'New merge requests the bot saw.',
+  wheel_mrs_skipped_total = 'New merge requests skipped, by reason.',
+  wheel_spins_total = 'Wheel spins that picked at least one reviewer.',
+  wheel_spins_empty_total = 'Spins with nobody eligible.',
+  wheel_reviewers_assigned_total = 'Reviewer assignments made on GitLab.',
+  wheel_gitlab_errors_total = 'GitLab write or lookup failures, by call and error kind.',
+  wheel_discord_posts_total = 'Discord messages posted.',
+  wheel_discord_errors_total = 'Discord call failures, by call and error kind.',
+  wheel_slot_fallbacks_total = 'Slots filled from outside their access levels, by slot.',
+  wheel_slots_empty_total = 'Slots left empty because nobody could fill them, by slot.',
+  wheel_declines_total = 'Winners who passed on an MR with the button.',
+  wheel_backlog_runs_total = 'Scheduled backlog spins run.',
+  wheel_commands_total = 'Slash commands and buttons handled, by command and outcome.',
+  wheel_links = 'Discord users with a linked GitLab account.',
+  wheel_links_pruned_total = 'Links erased because the person left the server.',
+  wheel_gateway_connects_total = 'Discord gateway connections opened.',
+  wheel_gateway_ready = '1 while the Discord gateway session is ready.',
+  wheel_state_errors_total = 'Failures saving the state file.',
+  wheel_roster_size = 'Reviewers on the wheel at the last spin (linked and holding the role).',
+  wheel_last_poll_success_timestamp_seconds = 'Unix time of the last successful poll.',
+  wheel_up = 'Always 1 while the process serves metrics.',
+}
+
+local Gauges = { wheel_roster_size = true, wheel_last_poll_success_timestamp_seconds = true, wheel_up = true, wheel_links = true, wheel_gateway_ready = true }
+
+function M.new(pollSeconds: number): Metrics
+  return { counters = {}, gauges = { wheel_up = 1 }, startedAt = os.time(), lastPollOk = nil, pollSeconds = pollSeconds }
+end
+
+local function label(value: string): string
+  return (value:lower():gsub('[^%w:_]', '_'))
+end
+
+local function key(name: string, labels: { [string]: string }?): string
+  assert(Help[name], `metrics: unknown series '{name}'`)
+  if not labels then return name end
+  local names = {}
+  for k in labels do table.insert(names, k) end
+  table.sort(names)
+  local parts = {}
+  for _, k in names do table.insert(parts, `{k}="{label(labels[k])}"`) end
+  return `{name}\{{table.concat(parts, ',')}\}`
+end
+
+function M.inc(m: Metrics, name: string, labels: { [string]: string }?, by: number?)
+  local k = key(name, labels)
+  m.counters[k] = (m.counters[k] or 0) + (by or 1)
+end
+
+function M.set(m: Metrics, name: string, value: number)
+  assert(Gauges[name], `metrics: '{name}' is not a gauge`)
+  m.gauges[name] = value
+end
+
+function M.pollOk(m: Metrics, now: number)
+  m.lastPollOk = now
+  M.set(m, 'wheel_last_poll_success_timestamp_seconds', now)
+end
+
+function M.healthy(m: Metrics, now: number): boolean
+  local since = m.lastPollOk or m.startedAt
+  return now - since <= 3 * m.pollSeconds + 60
+end
+
+function M.render(m: Metrics): string
+  local byName: { [string]: { string } } = {}
+  local function add(k: string, v: number)
+    local n = k:match '^([%w_]+)' :: string
+    byName[n] = byName[n] or {}
+    table.insert(byName[n], `{k} {v}`)
+  end
+  for k, v in m.counters do add(k, v) end
+  for k, v in m.gauges do add(k, v) end
+  local names = {}
+  for n in byName do table.insert(names, n) end
+  table.sort(names)
+  local out = {}
+  for _, n in names do
+    table.insert(out, `# HELP {n} {Help[n]}`)
+    table.insert(out, `# TYPE {n} {if Gauges[n] then 'gauge' else 'counter'}`)
+    table.sort(byName[n])
+    for _, line in byName[n] do table.insert(out, line) end
+  end
+  return table.concat(out, '\n') .. '\n'
+end
+
+function M.handler(m: Metrics, clock: () -> number): (request: { method: string, path: string }) -> { [string]: any }
+  return function(request)
+    if request.method ~= 'GET' then return { status = 405, body = 'method not allowed\n' } end
+    if request.path == '/metrics' then
+      return { status = 200, headers = { ['content-type'] = 'text/plain; version=0.0.4' }, body = M.render(m) }
+    elseif request.path == '/healthz' then
+      if M.healthy(m, clock()) then return { status = 200, body = 'ok\n' } end
+      return { status = 503, body = 'stale: no successful GitLab poll recently\n' }
+    end
+    return { status = 404, body = 'not found\n' }
+  end
+end
+
+return M

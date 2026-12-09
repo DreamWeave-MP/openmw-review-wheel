@@ -10,5 +10,6 @@ tests = [
   "tests/state.test.jsl",
   "tests/gitlab.test.jsl",
   "tests/discord.test.jsl",
+  "tests/metrics.test.jsl",
   "tests/links.test.jsl",
 ]

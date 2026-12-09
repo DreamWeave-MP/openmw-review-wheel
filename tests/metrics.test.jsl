@@ -1,0 +1,45 @@
+--!strict
+local test = require '@jess/test'
+local metrics = require '../src/metrics'
+local expect = test.expect
+local suite = test.new()
+
+suite.describe('metrics', function()
+  suite.it('renders Prometheus text, sorted, with HELP and TYPE', function()
+    local m = metrics.new(300)
+    metrics.inc(m, 'wheel_polls_total')
+    metrics.inc(m, 'wheel_polls_total')
+    metrics.inc(m, 'wheel_gitlab_errors_total', { kind = 'status:403', call = 'set_reviewers' })
+    metrics.set(m, 'wheel_roster_size', 7)
+    local text = metrics.render(m)
+    expect(text:find('wheel_polls_total 2\n', 1, true) ~= nil).toBe(true)
+    expect(text:find('wheel_gitlab_errors_total{call="set_reviewers",kind="status:403"} 1', 1, true) ~= nil).toBe(true)
+    expect(text:find('# TYPE wheel_roster_size gauge', 1, true) ~= nil).toBe(true)
+    expect(text:find('wheel_up 1', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('refuses series that are not declared, so nobody adds a per-user one by accident', function()
+    local m = metrics.new(300)
+    expect(function() metrics.inc(m, 'wheel_picked_alice_total') end).toThrow()
+  end)
+
+  suite.it('scrubs label values to a safe alphabet', function()
+    local m = metrics.new(300)
+    metrics.inc(m, 'wheel_poll_errors_total', { kind = 'a"b\n{c}' })
+    expect(metrics.render(m):find('kind="a_b__c_"', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('is healthy after a recent poll and stale after three missed', function()
+    local m = metrics.new(60)
+    metrics.pollOk(m, 1000)
+    expect(metrics.healthy(m, 1100)).toBe(true)
+    expect(metrics.healthy(m, 1000 + 3 * 60 + 61)).toBe(false)
+    local handler = metrics.handler(m, function() return 1100 end)
+    expect(handler({ method = 'GET', path = '/healthz' }).status).toBe(200)
+    expect(handler({ method = 'GET', path = '/metrics' }).status).toBe(200)
+    expect(handler({ method = 'GET', path = '/' }).status).toBe(404)
+    expect(handler({ method = 'POST', path = '/metrics' }).status).toBe(405)
+  end)
+end)
+
+return suite
