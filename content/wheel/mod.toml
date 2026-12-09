@@ -27,3 +27,8 @@ summary = "First release."
 version = "0.1.1"
 date = 2026-12-09
 summary = "Never treat a merge request older than a day as new."
+
+[[releases]]
+version = "0.1.2"
+date = 2026-12-09
+summary = "Never add reviewers past two; ping the ones an MR already has instead."
