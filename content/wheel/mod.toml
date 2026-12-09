@@ -22,3 +22,8 @@ arch = "x86_64"
 version = "0.1.0"
 date = 2026-12-09
 summary = "First release."
+
+[[releases]]
+version = "0.1.1"
+date = 2026-12-09
+summary = "Never treat a merge request older than a day as new."
