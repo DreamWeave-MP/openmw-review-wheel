@@ -1,0 +1,79 @@
+--!strict
+local config = require './config'
+
+type Reviewer = config.Reviewer
+type Slot = config.Slot
+
+export type Rng = (low: number, high: number) -> number
+
+export type Spin = {
+  eligible: { Reviewer },
+  picked: { Reviewer },
+  slots: { string },
+}
+
+local M = {}
+
+function M.eligible(roster: { Reviewer }, author: string?, alreadyReviewing: { string }, excluded: { number }?): { Reviewer }
+  local skip: { [string]: boolean } = {}
+  if author then skip[author:lower()] = true end
+  for _, name in alreadyReviewing do skip[name:lower()] = true end
+  local out = {}
+  for _, r in roster do
+    if not skip[r.gitlab:lower()] and not table.find(excluded or {}, r.gitlabId) then table.insert(out, r) end
+  end
+  return out
+end
+
+local function inSlot(r: Reviewer, slot: Slot): boolean
+  return r.accessLevel >= slot.minAccess and r.accessLevel <= slot.maxAccess
+end
+
+local function draw(pool: { Reviewer }, recent: { string }, rng: Rng): Reviewer?
+  if #pool == 0 then return nil end
+  local resting: { [string]: boolean } = {}
+  for _, name in recent do resting[name:lower()] = true end
+  local fresh: { Reviewer } = {}
+  for _, r in pool do
+    if not resting[r.gitlab:lower()] then table.insert(fresh, r) end
+  end
+  local from = if #fresh > 0 then fresh else pool
+  return from[rng(1, #from)]
+end
+
+function M.spin(eligible: { Reviewer }, slots: { Slot }, fallback: boolean, recent: { string }, rng: Rng): Spin
+  local picked: { Reviewer } = {}
+  local names: { string } = {}
+  local function remaining(filter: ((Reviewer) -> boolean)?): { Reviewer }
+    local out = {}
+    for _, r in eligible do
+      if not table.find(picked, r) and (not filter or filter(r)) then table.insert(out, r) end
+    end
+    return out
+  end
+  for _, slot in slots do
+    local winner = draw(remaining(function(r) return inSlot(r, slot) end), recent, rng)
+    local label = slot.name
+    if not winner and fallback then
+      winner = draw(remaining(), recent, rng)
+      label = `{slot.name}, as fallback`
+    end
+    if winner then
+      table.insert(picked, winner)
+      table.insert(names, label)
+    end
+  end
+  return { eligible = eligible, picked = picked, slots = names }
+end
+
+function M.remember(recent: { string }, picked: { Reviewer }, limit: number)
+  for _, r in picked do table.insert(recent, r.gitlab) end
+  while #recent > limit do table.remove(recent, 1) end
+end
+
+function M.defaultRng(): Rng
+  math.randomseed(os.time() + math.floor((os.clock() % 1) * 1e6))
+  return function(low: number, high: number): number return math.random(low, high) end
+end
+
+return M

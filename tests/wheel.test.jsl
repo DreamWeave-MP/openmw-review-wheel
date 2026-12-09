@@ -1,0 +1,93 @@
+--!strict
+local test = require '@jess/test'
+local config = require '../src/config'
+local wheel = require '../src/wheel'
+local fakes = require './fakes'
+local expect = test.expect
+local suite = test.new()
+
+local function person(name: string, id: number, level: number): config.Reviewer
+  return { gitlab = name, gitlabId = id, discord = `d{id}`, accessLevel = level }
+end
+
+local roster = {
+  person('alice', 1, 40),
+  person('bob', 2, 30),
+  person('carol', 3, 50),
+  person('dan', 4, 30),
+  person('erin', 5, 0),
+}
+local slots = config.parse('[gitlab]\nproject = "a/b"\n[discord]\nguild_id = "1"\nchannel_id = "2"\nrole_id = "3"\n').wheel.slots
+
+suite.describe('eligible', function()
+  suite.it('leaves out the author, current reviewers and anyone who passed', function()
+    local e = wheel.eligible(roster, 'Alice', { 'CAROL' }, { 4 })
+    local names = {}
+    for _, r in e do table.insert(names, r.gitlab) end
+    expect(names).toEqual { 'bob', 'erin' }
+  end)
+end)
+
+suite.describe('spin', function()
+  suite.it('fills a maintainer slot and a developer slot', function()
+    local s = wheel.spin(roster, slots, true, {}, fakes.firstRng())
+    expect(s.picked[1].gitlab).toBe 'alice'
+    expect(s.picked[2].gitlab).toBe 'bob'
+    expect(s.slots).toEqual { 'maintainer', 'developer' }
+  end)
+
+  suite.it('counts an owner as a maintainer, and never a non-member in either slot', function()
+    local s = wheel.spin({ roster[3], roster[5] }, slots, false, {}, fakes.firstRng())
+    expect(#s.picked).toBe(1)
+    expect(s.picked[1].gitlab).toBe 'carol'
+  end)
+
+  suite.it('falls back to anyone left when a slot has nobody', function()
+    local s = wheel.spin({ roster[2], roster[4] }, slots, true, {}, fakes.firstRng())
+    expect(s.slots).toEqual { 'maintainer, as fallback', 'developer' }
+    expect(s.picked[1].gitlab).toBe 'bob'
+    expect(s.picked[2].gitlab).toBe 'dan'
+  end)
+
+  suite.it('never picks the same person twice', function()
+    local s = wheel.spin({ roster[1] }, slots, true, {}, fakes.firstRng())
+    expect(#s.picked).toBe(1)
+  end)
+
+  suite.it('lets recent winners sit out while others are left', function()
+    local s = wheel.spin(roster, slots, true, { 'alice', 'bob' }, fakes.firstRng())
+    expect(s.picked[1].gitlab).toBe 'carol'
+    expect(s.picked[2].gitlab).toBe 'dan'
+  end)
+
+  suite.it('puts recent winners back when nobody else fits the slot', function()
+    local s = wheel.spin({ roster[1], roster[2] }, slots, true, { 'alice', 'bob' }, fakes.firstRng())
+    expect(s.picked[1].gitlab).toBe 'alice'
+    expect(s.picked[2].gitlab).toBe 'bob'
+  end)
+
+  suite.it('gives every maintainer a share over many spins', function()
+    local counts: { [string]: number } = {}
+    local rng = wheel.defaultRng()
+    for _ = 1, 3000 do
+      local s = wheel.spin(roster, slots, true, {}, rng)
+      counts[s.picked[1].gitlab] = (counts[s.picked[1].gitlab] or 0) + 1
+    end
+    expect((counts.alice or 0) > 1200).toBe(true)
+    expect((counts.carol or 0) > 1200).toBe(true)
+    expect(counts.bob).toBeNil()
+  end)
+end)
+
+suite.describe('remember', function()
+  suite.it('keeps only the last N', function()
+    local recent = {}
+    wheel.remember(recent, { roster[1], roster[2] }, 2)
+    wheel.remember(recent, { roster[3] }, 2)
+    expect(recent).toEqual { 'bob', 'carol' }
+    wheel.remember(recent, { roster[4] }, 0)
+    expect(#recent).toBe(0)
+  end)
+end)
+
+return suite
