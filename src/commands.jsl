@@ -1,0 +1,149 @@
+--!strict
+local bot = require './bot'
+local config = require './config'
+local discord = require './discord'
+local gitlab = require './gitlab'
+local links = require './links'
+local metrics = require './metrics'
+local roster = require './roster'
+
+export type Deps = {
+  config: config.Config,
+  bot: bot.Bot,
+  links: links.Links,
+  saveLinks: () -> (),
+  roster: roster.Roster,
+  gitlab: gitlab.Client,
+  discord: discord.Client,
+  applicationId: string,
+  metrics: metrics.Metrics,
+  now: () -> number,
+}
+
+export type Commands = {
+  handle: (self: Commands, interaction: unknown) -> (),
+  run: (self: Commands, discordId: string, roles: { string }, name: string, options: { [string]: string }) -> string,
+}
+
+local M = {}
+
+local function field(t: unknown, key: string): unknown
+  if type(t) ~= 'table' then return nil end
+  return (t :: { [string]: unknown })[key]
+end
+
+function M.new(deps: Deps): Commands
+  local cfg = deps.config
+  local commands = {} :: Commands
+
+  local function finishLink(discordId: string, gitlabName: string, gitlabId: number, hasRole: boolean): string
+    local displaced = links.set(deps.links, discordId, { gitlab = gitlabName, gitlabId = gitlabId })
+    if displaced then deps.roster:forget(displaced) end
+    deps.saveLinks()
+    deps.roster:forget(discordId)
+    local next = if hasRole then "You're on the wheel."
+      elseif cfg.discord.selfService then 'Run `/wheel join` to go on the wheel.'
+      else 'You go on the wheel once you have the reviewer role.'
+    return `Linked to GitLab **{gitlabName}**. {next}`
+  end
+
+  function commands.run(_self, discordId, roles, name, options)
+    local hasRole = table.find(roles, cfg.discord.roleId) ~= nil
+    if name == 'link' then
+      local wanted = (options.gitlab or ''):gsub('^@', ''):gsub('%s', '')
+      if not wanted:match '^[%w][%w%._%-]*$' then return "That doesn't look like a GitLab username." end
+      local id, canonical, err = deps.gitlab:user(wanted)
+      if not id then
+        if err == 'unknownUser' then return `GitLab has no user called **{wanted}**.` end
+        return "GitLab didn't answer. Try again in a minute."
+      end
+      return finishLink(discordId, canonical :: string, id, hasRole)
+    elseif name == 'unlink' then
+      local had = links.remove(deps.links, discordId)
+      deps.saveLinks()
+      deps.roster:forget(discordId)
+      if not had then return 'There was nothing to erase: the wheel had no GitLab link for you.' end
+      return 'Erased. The wheel no longer knows your GitLab account, and it will not pick you.'
+    elseif name == 'status' then
+      local link = deps.links.byDiscord[discordId]
+      local role = if hasRole then 'you have the reviewer role' else "you don't have the reviewer role"
+      if not link then return `You haven't linked a GitLab account, and {role}.` end
+      local onWheel = if hasRole then "You're on the wheel." else "You're not on the wheel."
+      return `Linked to GitLab **{link.gitlab}**, and {role}. {onWheel}`
+    elseif (name == 'join' or name == 'leave') and cfg.discord.selfService then
+      local on = name == 'join'
+      local ok, err = deps.discord:setRole(cfg.discord.guildId, discordId, cfg.discord.roleId, on)
+      deps.roster:forget(discordId)
+      if not ok then
+        metrics.inc(deps.metrics, 'wheel_discord_errors_total', { call = 'set_role', kind = err or 'unknown' })
+        return "Discord wouldn't change your role. The bot needs Manage Roles, and its own role must sit above the reviewer role."
+      end
+      if not on then return "You're off the wheel. Your GitLab link is kept; `/wheel unlink` erases it." end
+      if deps.links.byDiscord[discordId] then return "You're on the wheel." end
+      return 'You have the reviewer role. Now run `/wheel link <your GitLab username>` so the wheel can assign you.'
+    end
+    return "I don't know that command."
+  end
+
+  function commands.handle(self, interaction)
+    if field(interaction, 'guild_id') ~= cfg.discord.guildId then return end
+    local id, token = field(interaction, 'id'), field(interaction, 'token')
+    local member = field(interaction, 'member')
+    local user = field(member, 'user')
+    local discordId = field(user, 'id')
+    if type(id) ~= 'string' or type(token) ~= 'string' or type(discordId) ~= 'string' then return end
+
+    local roles: { string } = {}
+    local rawRoles = field(member, 'roles')
+    if type(rawRoles) == 'table' then
+      for _, r in rawRoles :: { unknown } do
+        if type(r) == 'string' then table.insert(roles, r) end
+      end
+    end
+
+    local kind = field(interaction, 'type')
+    local data = field(interaction, 'data')
+    local name: string? = nil
+    local options: { [string]: string } = {}
+    local customId: string? = nil
+    if kind == 2 and field(data, 'name') == 'wheel' then
+      local sub = field(data, 'options')
+      local first = if type(sub) == 'table' then (sub :: { unknown })[1] else nil
+      local subName = field(first, 'name')
+      if type(subName) == 'string' then name = subName end
+      local opts = field(first, 'options')
+      if type(opts) == 'table' then
+        for _, o in opts :: { unknown } do
+          local k, v = field(o, 'name'), field(o, 'value')
+          if type(k) == 'string' and type(v) == 'string' then options[k] = v end
+        end
+      end
+    elseif kind == 3 then
+      local c = field(data, 'custom_id')
+      if type(c) == 'string' and c:sub(1, 14) == 'wheel:decline:' then
+        customId = c
+        name = 'decline'
+      end
+    end
+    if not name then return end
+
+    local acked, ackErr = deps.discord:respond(id, token, { type = 5, data = { flags = 64 } })
+    if not acked then
+      metrics.inc(deps.metrics, 'wheel_discord_errors_total', { call = 'interaction', kind = ackErr or 'unknown' })
+      return
+    end
+
+    local ok, reply = pcall(function(): string
+      if customId then return deps.bot:decline(discordId, customId) end
+      return self:run(discordId, roles, name :: string, options)
+    end)
+    metrics.inc(deps.metrics, 'wheel_commands_total', { command = name :: string, outcome = if ok then 'ok' else 'error' })
+    local text = if ok then reply :: string else 'Something went wrong on my side. Try again in a minute.'
+    local edited, editErr = deps.discord:editResponse(deps.applicationId, token, { content = text })
+    if not edited then metrics.inc(deps.metrics, 'wheel_discord_errors_total', { call = 'interaction', kind = editErr or 'unknown' }) end
+  end
+
+  return commands
+end
+
+return M

@@ -1,0 +1,124 @@
+--!strict
+local test = require '@jess/test'
+local commands = require '../src/commands'
+local discord = require '../src/discord'
+local gitlab = require '../src/gitlab'
+local links = require '../src/links'
+local world = require './world'
+local expect = test.expect
+local suite = test.new()
+
+local has = world.has
+
+local function setup(options: { [string]: any }?): (any, commands.Commands)
+  local w: any = world.new(options or { unlinked = true })
+  local client = gitlab.new(w.gl.transport, w.cfg.gitlab.baseUrl, w.cfg.gitlab.project, 'tok', function() return w.clock end)
+  local c = commands.new {
+    config = w.cfg,
+    bot = w.bot,
+    links = w.links,
+    saveLinks = function() w.linkSaves += 1 end,
+    roster = w.roster,
+    gitlab = client,
+    discord = w.dc,
+    applicationId = 'app',
+    metrics = w.metrics,
+    now = function() return w.clock end,
+  }
+  return w, c
+end
+
+local Role = { world.Role }
+
+suite.describe('/wheel link', function()
+  suite.it('links the GitLab account named, by its canonical username', function()
+    local w, c = setup()
+    local reply = c:run('d1', Role, 'link', { gitlab = '@Alice' })
+    expect(reply).toBe "Linked to GitLab **alice**. You're on the wheel."
+    expect(w.links.byDiscord.d1).toEqual { gitlab = 'alice', gitlabId = 1 }
+    expect(w.linkSaves).toBe(1)
+  end)
+
+  suite.it('says what is missing for someone without the role', function()
+    local _, c = setup()
+    expect(c:run('d2', {}, 'link', { gitlab = 'bob' })).toBe 'Linked to GitLab **bob**. Run `/wheel join` to go on the wheel.'
+  end)
+
+  suite.it('says when GitLab has no such user, or the name is junk', function()
+    local _, c = setup()
+    expect(c:run('d1', Role, 'link', { gitlab = 'nobody' })).toBe 'GitLab has no user called **nobody**.'
+    expect(c:run('d1', Role, 'link', { gitlab = '../etc' })).toBe "That doesn't look like a GitLab username."
+  end)
+
+  suite.it('relinking moves the account; one GitLab account has one Discord user', function()
+    local w, c = setup()
+    links.set(w.links, 'old', { gitlab = 'alice', gitlabId = 1 })
+    c:run('d1', Role, 'link', { gitlab = 'alice' })
+    expect(w.links.byDiscord.old).toBeNil()
+    expect(w.links.byDiscord.d1 ~= nil).toBe(true)
+    c:run('d1', Role, 'link', { gitlab = 'bob' })
+    expect(w.links.byDiscord.d1.gitlab).toBe 'bob'
+  end)
+end)
+
+suite.describe('/wheel unlink and status', function()
+  suite.it('erases the link', function()
+    local w, c = setup { }
+    expect(has(c:run('d1', Role, 'status', {}), 'Linked to GitLab **alice**, and you have the reviewer role')).toBe(true)
+    expect(has(c:run('d1', Role, 'unlink', {}), 'Erased')).toBe(true)
+    expect(w.links.byDiscord.d1).toBeNil()
+    expect(has(c:run('d1', Role, 'unlink', {}), 'nothing to erase')).toBe(true)
+    expect(has(c:run('d1', {}, 'status', {}), "haven't linked")).toBe(true)
+  end)
+end)
+
+suite.describe('/wheel join and leave', function()
+  suite.it('gives and takes the role', function()
+    local w, c = setup()
+    w.dc.members.d9 = {}
+    expect(has(c:run('d9', {}, 'join', {}), '/wheel link')).toBe(true)
+    expect(w.dc.members.d9).toEqual { world.Role }
+    expect(has(c:run('d9', Role, 'leave', {}), "You're off the wheel")).toBe(true)
+    expect(w.dc.members.d9).toEqual {}
+  end)
+
+  suite.it("doesn't exist when self-service is off", function()
+    local _, c = setup { unlinked = true, toml = world.Config:gsub('role_id = "900"', 'role_id = "900"\nself_service = false') }
+    expect(c:run('d9', {}, 'join', {})).toBe "I don't know that command."
+  end)
+end)
+
+suite.describe('interactions', function()
+  local function interaction(kind: number, data: { [string]: unknown }, guild: string?): { [string]: unknown }
+    return {
+      id = 'i1', token = 'itok', type = kind, guild_id = guild or '1',
+      member = { user = { id = 'd1' }, roles = { world.Role } },
+      data = data,
+    }
+  end
+
+  suite.it('acknowledges privately, then answers', function()
+    local w, c = setup()
+    c:handle(interaction(2, { name = 'wheel', options = { { name = 'link', options = { { name = 'gitlab', value = 'alice' } } } } }))
+    expect(w.dc.responses[1]).toEqual { type = 5, data = { flags = 64 } }
+    expect(w.dc.edits).toEqual { "Linked to GitLab **alice**. You're on the wheel." }
+  end)
+
+  suite.it('routes the decline button to the bot', function()
+    local w, c = setup {}
+    world.addMr(w.gl, 70, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 70 }
+    w.bot:tick()
+    c:handle(interaction(3, { custom_id = discord.declineId(70, {}) }))
+    expect(w.dc.edits[1]).toBe "You're off !70. The wheel spun again and picked <@d3>."
+  end)
+
+  suite.it('ignores other servers and other buttons', function()
+    local w, c = setup()
+    c:handle(interaction(2, { name = 'wheel', options = { { name = 'status' } } }, '666'))
+    c:handle(interaction(3, { custom_id = 'something:else' }))
+    expect(#w.dc.responses).toBe(0)
+  end)
+end)
+
+return suite
