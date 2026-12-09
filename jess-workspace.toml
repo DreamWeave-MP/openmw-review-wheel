@@ -1,0 +1,7 @@
+manifest_version = 1
+
+[workspace]
+members = ["."]
+
+[dev-dependencies]
+"org.dreamweave.mod-template" = "0.4"

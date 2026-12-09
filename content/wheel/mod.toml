@@ -1,0 +1,20 @@
+id = "4815f85a-f914-4dbb-a495-bf9e137cac35"
+slug = "openmw_review_wheel"
+type = "tool"
+license = "GPL-3.0-or-later"
+
+[[maintainers]]
+name = "DreamWeave"
+url = "https://github.com/DreamWeave-MP"
+
+[runtimes]
+
+[package]
+format = "jpk"
+jess = "org.dreamweave.openmw-review-wheel"
+application = "openmw-review-wheel"
+
+[[platforms]]
+os = "linux"
+arch = "x86_64"
+
