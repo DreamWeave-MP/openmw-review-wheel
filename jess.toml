@@ -15,4 +15,5 @@ tests = [
   "tests/bot.test.jsl",
   "tests/links.test.jsl",
   "tests/commands.test.jsl",
+  "tests/gateway.test.jsl",
 ]

@@ -1,0 +1,245 @@
+--!strict
+local json = require '@jess/json'
+local net = require '@jess/net'
+
+export type Socket = {
+  state: string,
+  closeCode: number?,
+  closeReason: string?,
+  receive: (self: Socket, deadline: number?) -> ({ kind: string, data: string }?, string?, string?),
+  send: (self: Socket, data: string, kind: ('text' | 'binary')?, deadline: number?) -> (boolean, string?, string?),
+  close: (self: Socket, code: number?, reason: string?) -> (),
+}
+
+export type Connect = (url: string) -> (Socket?, string?, string?)
+
+export type Status = 'idle' | 'connecting' | 'identifying' | 'ready' | 'waiting' | 'stopped' | 'fatal'
+
+export type State = {
+  status: Status,
+  sessionId: string?,
+  resumeUrl: string?,
+  sequence: number?,
+  heartbeatInterval: number,
+  connects: number,
+  resumes: number,
+  fatal: string?,
+}
+
+export type Options = {
+  token: string,
+  url: string,
+  connect: Connect,
+  random: () -> number,
+  onDispatch: (kind: string, data: unknown) -> (),
+  onEvent: (event: string) -> (),
+  helloTimeoutMs: number?,
+  maxBackoffMs: number?,
+}
+
+export type Session = {
+  state: State,
+  run: (self: Session) -> (),
+  stop: (self: Session) -> (),
+}
+
+local M = {}
+
+M.Version = 10
+M.Intents = 0
+
+local Opcode = table.freeze {
+  dispatch = 0,
+  heartbeat = 1,
+  identify = 2,
+  resume = 6,
+  reconnect = 7,
+  invalidSession = 9,
+  hello = 10,
+  heartbeatAck = 11,
+}
+
+M.FatalCloseCodes = table.freeze {
+  [4004] = 'authentication failed: the bot token is wrong or revoked',
+  [4010] = 'invalid shard',
+  [4011] = 'sharding required',
+  [4012] = 'invalid API version',
+  [4013] = 'invalid intents',
+  [4014] = 'disallowed intents',
+}
+
+local FreshSessionCodes = table.freeze { [4007] = true, [4009] = true }
+
+local ResumableClose = 4000
+
+local function urlFor(base: string): string
+  return `{(base:gsub('/+$', ''))}/?v={M.Version}&encoding=json`
+end
+
+local function decode(text: string): { [string]: unknown }?
+  local ok, doc = pcall(function(): unknown return json.decode(text) end)
+  if ok and type(doc) == 'table' then return doc :: { [string]: unknown } end
+  return nil
+end
+
+function M.session(options: Options): Session
+  local state: State = { status = 'idle', heartbeatInterval = 0, connects = 0, resumes = 0 }
+  local stopping = false
+  local current: Socket? = nil
+
+  local function send(socket: Socket, payload: { [string]: unknown }): boolean
+    local sent = socket:send(json.encodeTable(payload), 'text', net.now() + 10000)
+    return sent
+  end
+
+  local function sequence(): unknown
+    return if state.sequence then state.sequence else json.null
+  end
+
+  local function heartbeat(socket: Socket, acknowledged: { value: boolean })
+    if not net.sleep(state.heartbeatInterval * options.random()) then return end
+    while socket.state == 'open' and not stopping do
+      if not acknowledged.value then
+        socket:close(ResumableClose, 'zombied connection')
+        return
+      end
+      acknowledged.value = false
+      if not send(socket, { op = Opcode.heartbeat, d = sequence() }) then return end
+      if not net.sleep(state.heartbeatInterval) then return end
+    end
+  end
+
+  local function connection(): string
+    local resuming = state.sessionId ~= nil and state.resumeUrl ~= nil
+    local base = if resuming then state.resumeUrl :: string else options.url
+    state.status = 'connecting'
+    state.connects += 1
+    options.onEvent 'connect'
+
+    local socket, _message, kind = options.connect(urlFor(base))
+    if not socket then return `connect: {kind}` end
+    current = socket
+
+    local hello = socket:receive(net.now() + (options.helloTimeoutMs or 20000))
+    local helloDoc = if hello then decode(hello.data) else nil
+    local helloData = if helloDoc then helloDoc.d else nil
+    if not helloDoc or helloDoc.op ~= Opcode.hello or type(helloData) ~= 'table' then
+      socket:close(ResumableClose, 'no hello')
+      return 'no Hello from the gateway'
+    end
+
+    state.heartbeatInterval = tonumber((helloData :: { [string]: unknown }).heartbeat_interval :: any) or 41250
+    local acknowledged = { value = true }
+    local beat = net.spawn(function() heartbeat(socket, acknowledged) end, 'gateway heartbeat')
+
+    state.status = 'identifying'
+    if resuming then
+      send(socket, { op = Opcode.resume, d = { token = options.token, session_id = state.sessionId, seq = sequence() } })
+    else
+      send(socket, {
+        op = Opcode.identify,
+        d = {
+          token = options.token,
+          intents = M.Intents,
+          properties = { os = 'linux', browser = 'openmw-review-wheel', device = 'openmw-review-wheel' },
+        },
+      })
+    end
+
+    local ended = 'closed'
+    while not stopping do
+      local frame, problem, problemKind = socket:receive()
+      if not frame then
+        if problemKind == 'cancelled' then
+          ended = 'cancelled'
+          break
+        end
+        local code = socket.closeCode
+        local fatal = if code then M.FatalCloseCodes[code] else nil
+        if fatal then
+          state.fatal = `close {code}: {fatal}`
+          ended = state.fatal :: string
+          break
+        end
+        if code and FreshSessionCodes[code] then
+          state.sessionId, state.sequence, state.resumeUrl = nil, nil, nil
+        end
+        ended = `connection ended: {problemKind or ''} {problem or ''} (close {tostring(code)})`
+        break
+      end
+
+      local payload = decode(frame.data)
+      if payload then
+        local op = payload.op
+        if op == Opcode.dispatch then
+          local seq = tonumber(payload.s :: any)
+          if seq then state.sequence = seq end
+          local kind = tostring(payload.t)
+          local data = payload.d
+          if kind == 'READY' and type(data) == 'table' then
+            local ready = data :: { [string]: unknown }
+            state.sessionId = tostring(ready.session_id)
+            state.resumeUrl = if type(ready.resume_gateway_url) == 'string' then ready.resume_gateway_url :: string else nil
+            state.status = 'ready'
+            options.onEvent 'ready'
+          elseif kind == 'RESUMED' then
+            state.status = 'ready'
+            state.resumes += 1
+            options.onEvent 'resumed'
+          end
+          options.onDispatch(kind, data)
+        elseif op == Opcode.heartbeat then
+          send(socket, { op = Opcode.heartbeat, d = sequence() })
+        elseif op == Opcode.heartbeatAck then
+          acknowledged.value = true
+        elseif op == Opcode.reconnect then
+          socket:close(ResumableClose, 'reconnect requested')
+          ended = 'reconnect requested'
+          break
+        elseif op == Opcode.invalidSession then
+          if payload.d ~= true then state.sessionId, state.sequence, state.resumeUrl = nil, nil, nil end
+          socket:close(ResumableClose, 'invalid session')
+          net.sleep(1000 + 4000 * options.random())
+          ended = 'invalid session'
+          break
+        end
+      end
+    end
+
+    beat:cancel()
+    if socket.state ~= 'closed' then socket:close(ResumableClose, 'reconnecting') end
+    current = nil
+    return ended
+  end
+
+  local session: Session = {
+    state = state,
+    run = function(_self: Session)
+      local backoff = 1000
+      while not stopping do
+        local connectedAt = net.now()
+        local ended = connection()
+        if stopping or ended == 'cancelled' then break end
+        if state.fatal then
+          state.status = 'fatal'
+          options.onEvent 'fatal'
+          return
+        end
+        options.onEvent 'down'
+        if net.now() - connectedAt > 60000 then backoff = 1000 end
+        state.status = 'waiting'
+        if not net.sleep(backoff * (0.5 + options.random())) then break end
+        backoff = math.min(backoff * 2, options.maxBackoffMs or 60000)
+      end
+      state.status = 'stopped'
+    end,
+    stop = function(_self: Session)
+      stopping = true
+      local socket = current
+      if socket and socket.state == 'open' then socket:close(1000, 'shutting down') end
+    end,
+  }
+  return session
+end
+
+return M
