@@ -90,6 +90,93 @@
       "groups": [],
       "extensions": {},
       "critical_extensions": []
+    },
+    {
+      "version": "0.1.2",
+      "locked_from": "15db80a55f44c2392dfe63b9516e9ca0671f9824",
+      "artifacts": [
+        {
+          "id": "jpk",
+          "format": "jpk",
+          "filename": "org.dreamweave.openmw-review-wheel-0.1.2.jpk",
+          "media_type": "application/vnd.jess.jpk",
+          "size": 83675,
+          "digests": {
+            "sha256": "e19740ffb822ae2b804fa8ccfd0144e177c9dcf335a8314e0862d50fe777b169"
+          },
+          "jess": {
+            "package": "org.dreamweave.openmw-review-wheel",
+            "jess_api": "1",
+            "content_digest": "d3fc9f3b8ed86ca77bf1c5663d12ea2b9dd4458dce8b58a675ae9d25ee43320c",
+            "dependencies": {}
+          }
+        },
+        {
+          "id": "jsw",
+          "format": "jsw",
+          "filename": "openmw-review-wheel-0.1.2.jsw",
+          "media_type": "application/vnd.jess.jsw",
+          "size": 84420,
+          "digests": {
+            "sha256": "9477e3259636a630d97fd6a5a62637c9a917d9154a7c283a7ede3e7fd1116d82"
+          },
+          "jess_workspace": {
+            "package": "org.dreamweave.openmw-review-wheel",
+            "builtin": "0.4.1",
+            "default": "org.dreamweave.openmw-review-wheel:openmw-review-wheel",
+            "targets": [
+              "org.dreamweave.openmw-review-wheel:openmw-review-wheel"
+            ],
+            "commands": {
+              "openmw-review-wheel": "org.dreamweave.openmw-review-wheel:openmw-review-wheel"
+            },
+            "packages": {
+              "org.dreamweave.openmw-review-wheel": {
+                "content_digest": "d3fc9f3b8ed86ca77bf1c5663d12ea2b9dd4458dce8b58a675ae9d25ee43320c",
+                "version": "0.1.2"
+              }
+            }
+          }
+        },
+        {
+          "id": "linux-x64",
+          "format": "binary",
+          "filename": "openmw-review-wheel-Linux-X64.zip",
+          "media_type": "application/zip",
+          "size": 37509860,
+          "digests": {
+            "sha256": "f47afde642193d5dca7c27395bb9d8e0882adcc29e6695bab5279c50eb94773c"
+          },
+          "platform": {
+            "os": "linux",
+            "arch": "x86_64"
+          }
+        }
+      ],
+      "runtimes": {},
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        }
+      ],
+      "provides": [],
+      "relationships": [],
+      "components": [
+        {
+          "id": "main",
+          "name": "OpenMW review wheel",
+          "path": ".",
+          "required": true,
+          "default": true,
+          "requires": [],
+          "conflicts": [],
+          "suggested_with": []
+        }
+      ],
+      "groups": [],
+      "extensions": {},
+      "critical_extensions": []
     }
   ]
 }
