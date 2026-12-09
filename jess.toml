@@ -17,3 +17,18 @@ tests = [
   "tests/commands.test.jsl",
   "tests/gateway.test.jsl",
 ]
+default_target = "openmw-review-wheel"
+
+[targets.openmw-review-wheel]
+kind = "command"
+command = "openmw-review-wheel"
+entry = "src/main.jsl"
+capabilities = [
+  "network.dns.resolve",
+  "network.tcp.connect",
+  "network.tcp.listen",
+  "process.environment",
+  "process.stdio",
+  "filesystem.read",
+  "filesystem.write",
+]

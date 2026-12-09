@@ -1,0 +1,232 @@
+--!strict
+local fs = require '@dream/fs'
+local net = require '@jess/net'
+local process = require '@dream/process'
+
+local bot = require './bot'
+local commands = require './commands'
+local config = require './config'
+local discord = require './discord'
+local gateway = require './gateway'
+local gitlab = require './gitlab'
+local http = require './http'
+local links = require './links'
+local metrics = require './metrics'
+local roster = require './roster'
+local state = require './state'
+local wheel = require './wheel'
+
+local function say(line: string)
+  process.write('stderr', `openmw-review-wheel: {line}\n`)
+end
+
+local function dirname(path: string): string
+  return path:match '^(.*)/[^/]*$' or '.'
+end
+
+local function resolve(base: string, path: string): string
+  if path:sub(1, 1) == '/' then return path end
+  return `{base}/{path}`
+end
+
+local function secret(name: string): string?
+  local value = process.env(name)
+  if value and value ~= '' then return value end
+  local file = process.env(`{name}_FILE`)
+  if file and file ~= '' then
+    local text = fs.readFileString(file)
+    if text then return (text:gsub('[\r\n]+$', '')) end
+  end
+  return nil
+end
+
+local function main(...: string): number
+  local configPath, once, dryRun, checkOnly = 'wheel.toml', false, false, false
+  local args = { ... }
+  local i = 1
+  while i <= #args do
+    local a = args[i]
+    if a == '--config' then
+      i += 1
+      configPath = args[i] or error('--config needs a path', 0)
+    elseif a == '--once' then
+      once = true
+    elseif a == '--dry-run' then
+      dryRun = true
+    elseif a == '--check' then
+      checkOnly = true
+    elseif a == '--help' or a == '-h' then
+      print 'openmw-review-wheel [--config wheel.toml] [--check] [--once] [--dry-run]'
+      return 0
+    else
+      say(`unknown argument '{a}'`)
+      return 2
+    end
+    i += 1
+  end
+
+  local text, _, kind = fs.readFileString(configPath)
+  if not text then
+    say(`cannot read {configPath}: {kind}`)
+    return 2
+  end
+  local ok, cfgOrErr = pcall(config.parse, text)
+  if not ok then
+    say(tostring(cfgOrErr))
+    return 2
+  end
+  local cfg = cfgOrErr :: config.Config
+  local base = dirname(configPath)
+
+  local token = secret(cfg.gitlab.tokenEnv)
+  if not token then
+    say(`set {cfg.gitlab.tokenEnv} (or {cfg.gitlab.tokenEnv}_FILE) to a GitLab access token with the api scope`)
+    return 2
+  end
+  local botToken = secret(cfg.discord.botTokenEnv)
+  if not botToken then
+    say(`set {cfg.discord.botTokenEnv} (or {cfg.discord.botTokenEnv}_FILE) to the Discord bot token`)
+    return 2
+  end
+
+  local statePath = resolve(base, cfg.paths.state)
+  local linksPath = resolve(base, cfg.paths.links)
+  local function now(): number return os.time() end
+  local lok, linksOrErr = pcall(links.load, linksPath)
+  if not lok then
+    say(tostring(linksOrErr))
+    return 2
+  end
+  local linked = linksOrErr :: links.Links
+
+  local transport = http.live()
+  local m = metrics.new(cfg.gitlab.pollSeconds)
+  local rng = wheel.defaultRng()
+  local gl = gitlab.new(transport, cfg.gitlab.baseUrl, cfg.gitlab.project, token, now)
+  local dc = discord.client(transport, cfg.discord.apiBase, botToken, function(ms: number) net.sleep(ms) end)
+
+  local function saveLinks()
+    if dryRun then return end
+    local saved, err = links.save(linksPath, linked)
+    if not saved then metrics.inc(m, 'wheel_state_errors_total', { kind = err or 'unknown' }) end
+  end
+
+  local who = roster.new {
+    links = linked,
+    saveLinks = saveLinks,
+    discord = dc,
+    gitlab = gl,
+    guildId = cfg.discord.guildId,
+    roleId = cfg.discord.roleId,
+    metrics = m,
+    now = now,
+  }
+
+  local status = 0
+  local finished, failure = net.run(function()
+    if checkOnly then
+      local response, err = transport {
+        method = 'GET',
+        url = `{cfg.gitlab.baseUrl}/api/v4/projects/{http.encode(cfg.gitlab.project)}`,
+        headers = { ['private-token'] = token :: string },
+      }
+      local glErr = if response then http.statusError(response) else err
+      local appId, dcErr = dc:applicationId()
+      if glErr then say(`GitLab refused: {glErr}`); status = 1 end
+      if not appId then say(`Discord refused: {dcErr}`); status = 1 end
+      if status == 0 then
+        say(`config ok: {links.count(linked)} linked, slots {#cfg.wheel.slots}, backlog {if cfg.backlog.enabled then 'on' else 'off'}`)
+      end
+      return
+    end
+
+    local instance = bot.new {
+      config = cfg,
+      roster = who,
+      links = linked,
+      gitlab = gl,
+      discord = if dryRun then nil else dc,
+      metrics = m,
+      rng = rng,
+      now = now,
+      state = state.load(statePath, now()),
+      save = if dryRun then function(_s: state.State): (boolean, string?) return true, nil end
+        else function(s: state.State): (boolean, string?) return state.save(statePath, s) end,
+      dryRun = dryRun,
+      report = function(line: string) print(line) end,
+    }
+
+    if cfg.metrics.listen and not once then
+      local server, _message, serveKind = (require '@jess/http').serve {
+        address = cfg.metrics.listen,
+        handler = metrics.handler(m, now) :: any,
+        maxConnections = 16,
+        maxBodyBytes = 1024,
+        onError = function() end,
+      }
+      if not server then
+        say(`cannot serve metrics on {cfg.metrics.listen}: {serveKind}`)
+        status = 2
+        return
+      end
+    end
+
+    if not once and not dryRun then
+      local appId, err = dc:applicationId()
+      if not appId then
+        say(`Discord refused the bot token: {err}`)
+        status = 2
+        return
+      end
+      local registered, regErr = dc:registerCommands(appId, cfg.discord.guildId, discord.commands(cfg.discord.selfService))
+      if not registered then say(`could not register /wheel: {regErr}`) end
+
+      local handler = commands.new {
+        config = cfg,
+        bot = instance,
+        links = linked,
+        saveLinks = saveLinks,
+        roster = who,
+        gitlab = gl,
+        discord = dc,
+        applicationId = appId,
+        metrics = m,
+        now = now,
+      }
+      local websocket = require '@jess/websocket'
+      local session = gateway.session {
+        token = botToken :: string,
+        url = cfg.discord.gatewayUrl,
+        connect = function(url: string)
+          return websocket.connect(url, { timeoutMs = 30000, maxMessageBytes = 4 * 1024 * 1024 }) :: any
+        end,
+        random = function(): number return math.random() end,
+        onDispatch = function(kind: string, data: unknown)
+          if kind == 'INTERACTION_CREATE' then
+            net.spawn(function() handler:handle(data) end, 'interaction')
+          end
+        end,
+        onEvent = function(event: string)
+          if event == 'connect' then metrics.inc(m, 'wheel_gateway_connects_total') end
+          metrics.set(m, 'wheel_gateway_ready', if event == 'ready' or event == 'resumed' then 1 else 0)
+          if event == 'fatal' then say('Discord closed the gateway for good; check the bot token') end
+        end,
+      }
+      net.spawn(function() session:run() end, 'gateway')
+    end
+
+    say(`started: {links.count(linked)} linked, every {cfg.gitlab.pollSeconds}s{if dryRun then ', dry run' else ''}`)
+    repeat
+      instance:tick()
+      if once then break end
+    until not net.sleep(cfg.gitlab.pollSeconds * 1000)
+  end)
+  token, botToken = nil, nil
+  if not finished then
+    say(`stopped: {failure or 'unknown error'}`)
+    return 1
+  end
+  return status
+end
+
+return main(...)
