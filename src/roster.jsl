@@ -1,0 +1,84 @@
+--!strict
+local config = require './config'
+local discord = require './discord'
+local gitlab = require './gitlab'
+local links = require './links'
+local metrics = require './metrics'
+
+type Reviewer = config.Reviewer
+
+export type Roster = {
+  current: (self: Roster) -> ({ Reviewer }, boolean),
+  forget: (self: Roster, discordId: string) -> (),
+}
+
+export type Deps = {
+  links: links.Links,
+  saveLinks: () -> (),
+  discord: discord.Client,
+  gitlab: gitlab.Client,
+  guildId: string,
+  roleId: string,
+  metrics: metrics.Metrics,
+  now: () -> number,
+}
+
+local M = {}
+
+M.RoleCacheSeconds = 300
+
+function M.new(deps: Deps): Roster
+  local cache: { [string]: { has: boolean, at: number } } = {}
+  local roster = {} :: Roster
+
+  local function hasRole(discordId: string): (boolean?, string?)
+    local hit = cache[discordId]
+    if hit and deps.now() - hit.at < M.RoleCacheSeconds then return hit.has, nil end
+    local member, err = deps.discord:getMember(deps.guildId, discordId)
+    if not member then
+      if err == 'unknownMember' then
+        links.remove(deps.links, discordId)
+        deps.saveLinks()
+        metrics.inc(deps.metrics, 'wheel_links_pruned_total')
+        return false, nil
+      end
+      return nil, err
+    end
+    local has = table.find(member.roles, deps.roleId) ~= nil
+    cache[discordId] = { has = has, at = deps.now() }
+    return has, nil
+  end
+
+  function roster.current(_self)
+    local out: { Reviewer } = {}
+    local transient = false
+    local snapshot = table.clone(deps.links.byDiscord)
+    for discordId, link in snapshot do
+      local has, err = hasRole(discordId)
+      if has == nil then
+        metrics.inc(deps.metrics, 'wheel_discord_errors_total', { call = 'get_member', kind = err or 'unknown' })
+        transient = true
+      elseif has then
+        local level, levelErr = deps.gitlab:accessLevel(link.gitlabId)
+        if level == nil then
+          metrics.inc(deps.metrics, 'wheel_gitlab_errors_total', { call = 'access_level', kind = levelErr or 'unknown' })
+          transient = true
+        else
+          table.insert(out, { gitlab = link.gitlab, gitlabId = link.gitlabId, discord = discordId, accessLevel = level })
+        end
+      end
+    end
+    table.sort(out, function(a: Reviewer, b: Reviewer): boolean return a.gitlab:lower() < b.gitlab:lower() end)
+    metrics.set(deps.metrics, 'wheel_roster_size', #out)
+    metrics.set(deps.metrics, 'wheel_links', links.count(deps.links))
+    return out, transient
+  end
+
+  function roster.forget(_self, discordId)
+    cache[discordId] = nil
+  end
+
+  return roster
+end
+
+return M
