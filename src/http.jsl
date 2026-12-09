@@ -1,0 +1,65 @@
+--!strict
+local json = require '@jess/json'
+
+export type Request = {
+  method: string,
+  url: string,
+  headers: { [string]: string }?,
+  json: unknown?,
+}
+
+export type Response = {
+  status: number,
+  headers: { [string]: string },
+  body: buffer,
+}
+
+export type Transport = (request: Request) -> (Response?, string?)
+
+local M = {}
+
+local UserAgent = 'openmw-review-wheel/0.1 (+GPL-3.0-or-later)'
+
+function M.live(): Transport
+  local http = require '@jess/http'
+  return function(request: Request): (Response?, string?)
+    local headers = table.clone(request.headers or {})
+    headers['user-agent'] = UserAgent
+    headers['accept'] = 'application/json'
+    local response, _message, kind = http.request {
+      url = request.url,
+      method = request.method,
+      headers = headers,
+      json = request.json,
+      maxBytes = 4 * 1024 * 1024,
+      timeoutMs = 20000,
+      maxRedirects = 0,
+    }
+    if not response then return nil, `network:{kind or 'unknown'}` end
+    return { status = response.status, headers = response.headers, body = response.body }, nil
+  end
+end
+
+function M.decode(response: Response): (unknown?, string?)
+  local text = buffer.tostring(response.body)
+  local ok, value = pcall(function(): unknown return json.decode(text) end)
+  if not ok then return nil, 'decode' end
+  return value, nil
+end
+
+function M.encode(s: string): string
+  return (s:gsub('[^%w%-%._~]', function(c: string): string return string.format('%%%02X', string.byte(c)) end))
+end
+
+function M.statusError(response: Response): string?
+  if response.status >= 200 and response.status < 300 then return nil end
+  return `status:{response.status}`
+end
+
+function M.transient(kind: string): boolean
+  if kind:match '^network:' then return true end
+  local code = tonumber(kind:match '^status:(%d+)$')
+  return code ~= nil and (code == 429 or code >= 500)
+end
+
+return M

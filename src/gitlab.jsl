@@ -1,0 +1,210 @@
+--!strict
+local http = require './http'
+
+export type MergeRequest = {
+  iid: number,
+  title: string,
+  url: string,
+  createdAt: string,
+  updatedAt: string,
+  state: string,
+  draft: boolean,
+  labels: { string },
+  author: string?,
+  authorIsBot: boolean,
+  reviewerIds: { number },
+  reviewerNames: { string },
+}
+
+export type Client = {
+  listOpenedSince: (self: Client, since: string) -> ({ MergeRequest }?, string?),
+  listStale: (self: Client, before: string, limit: number) -> ({ MergeRequest }?, string?),
+  getMergeRequest: (self: Client, iid: number) -> (MergeRequest?, string?),
+  user: (self: Client, username: string) -> (number?, string?, string?),
+  userId: (self: Client, username: string) -> (number?, string?),
+  accessLevel: (self: Client, userId: number) -> (number?, string?),
+  addReviewers: (self: Client, mr: MergeRequest, ids: { number }) -> (boolean, string?),
+  setReviewers: (self: Client, iid: number, ids: { number }) -> (boolean, string?),
+  note: (self: Client, iid: number, body: string) -> (boolean, string?),
+}
+
+local M = {}
+
+local function field(t: unknown, key: string): unknown
+  if type(t) ~= 'table' then return nil end
+  return (t :: { [string]: unknown })[key]
+end
+
+function M.parseMergeRequest(raw: unknown): MergeRequest?
+  local iid, title, url, created = field(raw, 'iid'), field(raw, 'title'), field(raw, 'web_url'), field(raw, 'created_at')
+  if type(iid) ~= 'number' or type(title) ~= 'string' or type(url) ~= 'string' or type(created) ~= 'string' then
+    return nil
+  end
+  local author = field(raw, 'author')
+  local labels: { string } = {}
+  local rawLabels = field(raw, 'labels')
+  if type(rawLabels) == 'table' then
+    for _, l in rawLabels :: { unknown } do
+      if type(l) == 'string' then table.insert(labels, l) end
+    end
+  end
+  local ids, names = {}, {}
+  local reviewers = field(raw, 'reviewers')
+  if type(reviewers) == 'table' then
+    for _, r in reviewers :: { unknown } do
+      local id, name = field(r, 'id'), field(r, 'username')
+      if type(id) == 'number' then table.insert(ids, id) end
+      if type(name) == 'string' then table.insert(names, name) end
+    end
+  end
+  local draft = field(raw, 'draft')
+  if draft == nil then draft = field(raw, 'work_in_progress') end
+  local authorName = field(author, 'username')
+  return {
+    iid = iid,
+    title = title,
+    url = url,
+    createdAt = created,
+    updatedAt = (if type(field(raw, 'updated_at')) == 'string' then field(raw, 'updated_at') else created) :: string,
+    state = (if type(field(raw, 'state')) == 'string' then field(raw, 'state') else 'opened') :: string,
+    draft = draft == true,
+    labels = labels,
+    author = if type(authorName) == 'string' then authorName else nil,
+    authorIsBot = field(author, 'bot') == true,
+    reviewerIds = ids,
+    reviewerNames = names,
+  }
+end
+
+function M.new(transport: http.Transport, baseUrl: string, project: string, token: string, clock: (() -> number)?): Client
+  local now = clock or os.time
+  local api = `{baseUrl}/api/v4`
+  local projectPath = `{api}/projects/{http.encode(project)}`
+  local headers: { [string]: string } = if token == '' then {} else { ['private-token'] = token }
+  local ids: { [string]: { id: number, username: string } } = {}
+  local levels: { [number]: { level: number, at: number } } = {}
+
+  local function getJson(url: string): (unknown?, string?)
+    local response, err = transport { method = 'GET', url = url, headers = headers }
+    if not response then return nil, err end
+    local bad = http.statusError(response)
+    if bad then return nil, bad end
+    local doc, decodeErr = http.decode(response)
+    if doc == nil then return nil, decodeErr or 'decode' end
+    return doc, nil
+  end
+
+  local client = {} :: Client
+
+  local function list(query: string, maxPages: number): ({ MergeRequest }?, string?)
+    local out: { MergeRequest } = {}
+    for page = 1, maxPages do
+      local doc, err = getJson(`{projectPath}/merge_requests?state=opened&per_page=100&page={page}&{query}`)
+      if type(doc) ~= 'table' then return nil, err or 'decode' end
+      local n = 0
+      for _, raw in doc :: { unknown } do
+        n += 1
+        local mr = M.parseMergeRequest(raw)
+        if mr then table.insert(out, mr) end
+      end
+      if n < 100 then break end
+    end
+    return out, nil
+  end
+
+  function client.listOpenedSince(_self: Client, since: string): ({ MergeRequest }?, string?)
+    return list(`order_by=created_at&sort=asc&created_after={http.encode(since)}`, 5)
+  end
+
+  function client.listStale(_self: Client, before: string, limit: number): ({ MergeRequest }?, string?)
+    return list(`order_by=updated_at&sort=asc&updated_before={http.encode(before)}`, math.max(1, math.ceil(limit / 100)))
+  end
+
+  function client.getMergeRequest(_self: Client, iid: number): (MergeRequest?, string?)
+    local doc, err = getJson(`{projectPath}/merge_requests/{iid}`)
+    if doc == nil then return nil, err end
+    local mr = M.parseMergeRequest(doc)
+    if not mr then return nil, 'decode' end
+    return mr, nil
+  end
+
+  function client.user(_self: Client, username: string): (number?, string?, string?)
+    local key = username:lower()
+    local cached = ids[key]
+    if cached then return cached.id, cached.username, nil end
+    local doc, err = getJson(`{api}/users?username={http.encode(username)}`)
+    if doc == nil then return nil, nil, err end
+    local first = if type(doc) == 'table' then (doc :: { unknown })[1] else nil
+    local id, name = field(first, 'id'), field(first, 'username')
+    if type(id) == 'number' and type(name) == 'string' then
+      ids[key] = { id = id, username = name }
+      return id, name, nil
+    end
+    return nil, nil, 'unknownUser'
+  end
+
+  function client.accessLevel(_self: Client, userId: number): (number?, string?)
+    local cached = levels[userId]
+    if cached and now() - cached.at < 3600 then return cached.level, nil end
+    local doc, err = getJson(`{projectPath}/members/all/{userId}`)
+    local level: number
+    if doc == nil then
+      if err ~= 'status:404' then return nil, err end
+      level = 0
+    else
+      local raw = field(doc, 'access_level')
+      level = if type(raw) == 'number' then raw else 0
+    end
+    levels[userId] = { level = level, at = now() }
+    return level, nil
+  end
+
+  function client.userId(self: Client, username: string): (number?, string?)
+    local id, _name, err = self:user(username)
+    return id, err
+  end
+
+  function client.setReviewers(_self: Client, iid: number, wanted: { number }): (boolean, string?)
+    local response, err = transport {
+      method = 'PUT',
+      url = `{projectPath}/merge_requests/{iid}`,
+      headers = headers,
+      json = { reviewer_ids = wanted },
+    }
+    if not response then return false, err end
+    local bad = http.statusError(response)
+    if bad then return false, bad end
+    local updated = M.parseMergeRequest((http.decode(response)))
+    if updated then
+      for _, id in wanted do
+        if not table.find(updated.reviewerIds, id) then return false, 'reviewerRejected' end
+      end
+    end
+    return true, nil
+  end
+
+  function client.addReviewers(self: Client, mr: MergeRequest, newIds: { number }): (boolean, string?)
+    local all = table.clone(mr.reviewerIds)
+    for _, id in newIds do
+      if not table.find(all, id) then table.insert(all, id) end
+    end
+    return self:setReviewers(mr.iid, all)
+  end
+
+  function client.note(_self: Client, iid: number, body: string): (boolean, string?)
+    local response, err = transport {
+      method = 'POST',
+      url = `{projectPath}/merge_requests/{iid}/notes`,
+      headers = headers,
+      json = { body = body },
+    }
+    if not response then return false, err end
+    local bad = http.statusError(response)
+    if bad then return false, bad end
+    return true, nil
+  end
+
+  return client
+end
+
+return M
