@@ -53,8 +53,10 @@ function M.parseMergeRequest(raw: unknown): MergeRequest?
   if type(reviewers) == 'table' then
     for _, r in reviewers :: { unknown } do
       local id, name = field(r, 'id'), field(r, 'username')
-      if type(id) == 'number' then table.insert(ids, id) end
-      if type(name) == 'string' then table.insert(names, name) end
+      if type(id) == 'number' then
+        table.insert(ids, id)
+        table.insert(names, if type(name) == 'string' then name else `user {id}`)
+      end
     end
   end
   local draft = field(raw, 'draft')

@@ -107,6 +107,44 @@ suite.describe('a new MR', function()
     expect(#w.dc.posts).toBe(1)
   end)
 
+  suite.it('pings the reviewers an MR already has instead of adding more', function()
+    local w = world.new()
+    world.addMr(w.gl, 40, '2026-12-09T09:01:00Z', { reviewers = { { id = 3, username = 'carol' }, { id = 7, username = 'erin' } } })
+    w.gl.opened = { 40 }
+    w.bot:tick()
+    expect(w.gl.puts).toBe(0)
+    expect(#w.gl.notes).toBe(1)
+    expect(has(w.gl.notes[1].body, '@carol and @erin')).toBe(true)
+    expect(#w.dc.posts).toBe(1)
+    local text = content(w.dc.posts[1])
+    expect(has(text, 'already has its reviewers')).toBe(true)
+    expect(has(text, '<@d3> and **erin**')).toBe(true)
+    expect((w.dc.posts[1].allowed_mentions :: any).users).toEqual { 'd3' }
+    expect(has(metrics.render(w.metrics), 'wheel_nudges_total{kind="new"} 1')).toBe(true)
+  end)
+
+  suite.it('only spins for the slots existing reviewers leave open', function()
+    local w = world.new()
+    world.addMr(w.gl, 41, '2026-12-09T09:01:00Z', { reviewers = { { id = 3, username = 'carol' } } })
+    w.gl.opened = { 41 }
+    w.bot:tick()
+    local reviewers = w.gl.mrs[41].reviewers
+    expect(#reviewers).toBe(2)
+    expect(reviewers[1].username).toBe 'carol'
+    expect(w.gl.levels[reviewers[2].id]).toBe(30)
+    expect(has(content(w.dc.posts[1]), '(developer)')).toBe(true)
+    expect(has(content(w.dc.posts[1]), '(maintainer)')).toBe(false)
+  end)
+
+  suite.it('counts a reviewer outside every slot toward the two', function()
+    local w = world.new()
+    world.addMr(w.gl, 42, '2026-12-09T09:01:00Z', { reviewers = { { id = 7, username = 'erin' } } })
+    w.gl.opened = { 42 }
+    w.bot:tick()
+    expect(#w.gl.mrs[42].reviewers).toBe(2)
+    expect(has(content(w.dc.posts[1]), '(maintainer)')).toBe(true)
+  end)
+
   suite.it('retries a transient GitLab failure without moving the cursor past it', function()
     local w = world.new()
     world.addMr(w.gl, 30, '2026-12-09T09:05:00Z')

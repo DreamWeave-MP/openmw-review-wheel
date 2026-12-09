@@ -80,10 +80,72 @@ local function post(bot: Bot, payload: { [string]: unknown })
   end
 end
 
+local function openSlots(bot: Bot, mr: gitlab.MergeRequest): ({ config.Slot }?, string?)
+  local slots = bot.deps.config.wheel.slots
+  local taken: { [number]: boolean } = {}
+  local spare = 0
+  for _, id in mr.reviewerIds do
+    local level, err = bot.deps.gitlab:accessLevel(id)
+    if not level then return nil, err end
+    local matched = false
+    for i, slot in slots do
+      if not taken[i] and level >= slot.minAccess and level <= slot.maxAccess then
+        taken[i] = true
+        matched = true
+        break
+      end
+    end
+    if not matched then spare += 1 end
+  end
+  local open = {}
+  for i, slot in slots do
+    if not taken[i] then table.insert(open, slot) end
+  end
+  while spare > 0 and #open > 0 do
+    table.remove(open)
+    spare -= 1
+  end
+  return open, nil
+end
+
+local function nudge(bot: Bot, mr: gitlab.MergeRequest, kind: discord.SpinKind, waitedDays: number?): 'done'
+  local deps = bot.deps
+  local cfg = deps.config
+  local m = deps.metrics
+  local reviewers: { discord.Nudged } = {}
+  for i, id in mr.reviewerIds do
+    table.insert(reviewers, { gitlab = mr.reviewerNames[i] or `user {id}`, discord = links.discordFor(deps.links, id) })
+  end
+  if deps.dryRun then
+    deps.report(`dry run: {kind} !{mr.iid} already has {table.concat(mr.reviewerNames, ', ')}, pinging them`)
+    metrics.inc(m, 'wheel_nudges_total', { kind = kind })
+    return 'done'
+  end
+  metrics.inc(m, 'wheel_nudges_total', { kind = kind })
+  if cfg.gitlab.comment then
+    local noted, noteErr = deps.gitlab:note(mr.iid, discord.gitlabNudge(mr.reviewerNames, kind))
+    if not noted then metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'note', kind = noteErr or 'unknown' }) end
+  end
+  post(bot, discord.nudgeMessage { mr = mr, reviewers = reviewers, kind = kind, waitedDays = waitedDays })
+  return 'done'
+end
+
 local function spinFor(bot: Bot, mr: gitlab.MergeRequest, kind: discord.SpinKind, waitedDays: number?): 'done' | 'retry'
   local deps = bot.deps
   local cfg = deps.config
   local m = deps.metrics
+
+  local slots = cfg.wheel.slots
+  if #mr.reviewerIds > 0 then
+    local open, levelErr = openSlots(bot, mr)
+    if not open then
+      local errKind = levelErr or 'unknown'
+      metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'access_level', kind = errKind })
+      return if http.transient(errKind) and kind == 'new' then 'retry' else 'done'
+    end
+    if #open == 0 then return nudge(bot, mr, kind, waitedDays) end
+    slots = open
+  end
 
   local current, transient = deps.roster:current()
   local eligible = wheel.eligible(current, mr.author, mr.reviewerNames)
@@ -93,7 +155,7 @@ local function spinFor(bot: Bot, mr: gitlab.MergeRequest, kind: discord.SpinKind
     return 'done'
   end
 
-  local spin = wheel.spin(eligible, cfg.wheel.slots, cfg.wheel.fallback, bot.recent, deps.rng)
+  local spin = wheel.spin(eligible, slots, cfg.wheel.fallback, bot.recent, deps.rng)
   if #spin.picked == 0 then
     metrics.inc(m, 'wheel_spins_empty_total')
     return 'done'
@@ -119,7 +181,7 @@ local function spinFor(bot: Bot, mr: gitlab.MergeRequest, kind: discord.SpinKind
   end
   metrics.inc(m, 'wheel_reviewers_assigned_total', nil, #ids)
   metrics.inc(m, 'wheel_spins_total', { kind = kind })
-  countSlots(m, spin, cfg.wheel.slots)
+  countSlots(m, spin, slots)
   wheel.remember(bot.recent, spin.picked, cfg.wheel.avoidRecent)
 
   if cfg.gitlab.comment then

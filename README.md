@@ -40,11 +40,15 @@ Every `poll_seconds` the bot:
    isn't missed.
 2. Skips drafts, MRs with an opt-out label (`no-wheel`), MRs opened by GitLab bots, and MRs
    opened more than a day ago, which are the weekly backlog spin's job.
-3. Leaves out the author and anyone already reviewing, then fills each slot in order. The last
-   couple of winners sit out while anyone else fits. A slot nobody fits goes to anyone else on the
-   wheel ("maintainer, as fallback") unless `fallback = false`.
-4. Adds the winners as reviewers, keeping anyone already there, and checks GitLab's answer.
-5. Leaves a note on the MR @-mentioning them, unless `comment = false`.
+3. Counts the reviewers the MR already has against the slots. If they fill both, it adds nobody
+   and pings them instead: a note @-mentioning them on GitLab, and a Discord post that pings
+   whoever of them has run `/wheel link`. If one slot is already covered, it spins only for the
+   other.
+4. Leaves out the author and anyone already reviewing, then fills each open slot. The last couple
+   of winners sit out while anyone else fits. A slot nobody fits goes to anyone else on the wheel
+   ("maintainer, as fallback") unless `fallback = false`.
+5. Adds the winners as reviewers, keeping anyone already there, checks GitLab's answer, and
+   leaves a note on the MR @-mentioning them, unless `comment = false`.
 6. Posts the spin to Discord with a **"Can't review it: spin again"** button, pinging only the
    winners.
 
@@ -164,7 +168,7 @@ With `[metrics] listen` set:
 | --- | --- |
 | `wheel_polls_total`, `wheel_poll_errors_total{kind}` | GitLab reachability and the token. |
 | `wheel_mrs_seen_total`, `wheel_mrs_skipped_total{reason}` | New MRs, and why any were skipped. |
-| `wheel_spins_total{kind}`, `wheel_spins_empty_total` | Spins by kind, and spins with nobody eligible. |
+| `wheel_spins_total{kind}`, `wheel_spins_empty_total`, `wheel_nudges_total{kind}` | Spins by kind, spins with nobody eligible, and MRs whose existing reviewers were pinged instead. |
 | `wheel_slot_fallbacks_total{slot}`, `wheel_slots_empty_total{slot}` | Too few maintainers or developers. |
 | `wheel_reviewers_assigned_total`, `wheel_declines_total`, `wheel_backlog_runs_total` | |
 | `wheel_gitlab_errors_total{call,kind}`, `wheel_discord_errors_total{call,kind}` | Failed calls. |

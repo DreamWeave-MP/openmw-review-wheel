@@ -207,6 +207,53 @@ function M.message(spin: SpinMessage): { [string]: unknown }
   }
 end
 
+export type Nudged = { gitlab: string, discord: string? }
+
+export type NudgeMessage = {
+  mr: gitlab.MergeRequest,
+  reviewers: { Nudged },
+  kind: SpinKind,
+  waitedDays: number?,
+}
+
+function M.nudgeMessage(nudge: NudgeMessage): { [string]: unknown }
+  local names, pings = {}, {}
+  for _, r in nudge.reviewers do
+    if r.discord then
+      table.insert(names, `<@{r.discord}>`)
+      table.insert(pings, r.discord)
+    else
+      table.insert(names, `**{M.escapeTitle(r.gitlab)}**`)
+    end
+  end
+  local mr = nudge.mr
+  local head = if nudge.kind == 'backlog' then `🎡 **Backlog wheel**: this one has waited {nudge.waitedDays or '?'} days`
+    else '🎡 **Review wheel**'
+  return {
+    content = `{head}, and it already has its reviewers.\n`
+      .. `Poking {table.concat(names, ' and ')}: have a look when you can!\n`
+      .. `[!{mr.iid} {M.escapeTitle(mr.title)}](<{mr.url}>)`,
+    allowed_mentions = { parse = {}, users = pings },
+    nonce = (`w{mr.iid}p{nudge.kind:sub(1, 1)}`):sub(1, 25),
+    components = {
+      {
+        type = 1,
+        components = {
+          { type = 2, style = 2, label = "Can't review it: spin again", custom_id = M.declineId(mr.iid, {}) },
+        },
+      },
+    },
+  }
+end
+
+function M.gitlabNudge(names: { string }, kind: SpinKind): string
+  local mentions = {}
+  for _, name in names do table.insert(mentions, `@{name}`) end
+  local lead = if kind == 'backlog' then 'This MR has been waiting a while, so the backlog wheel came round to its reviewers: '
+    else 'The review wheel came round to this MR, and it already has its reviewers: '
+  return `:ferris_wheel: {lead}{table.concat(mentions, ' and ')}. Have a look when you can.`
+end
+
 function M.gitlabNote(picked: { Reviewer }, kind: SpinKind, passedBy: string?): string
   local names = {}
   for _, r in picked do table.insert(names, `@{r.gitlab}`) end

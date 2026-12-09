@@ -17,6 +17,7 @@ local Help: { [string]: string } = {
   wheel_mrs_skipped_total = 'New merge requests skipped, by reason.',
   wheel_spins_total = 'Wheel spins that picked at least one reviewer.',
   wheel_spins_empty_total = 'Spins with nobody eligible.',
+  wheel_nudges_total = 'MRs that already had their reviewers, who were pinged instead, by kind.',
   wheel_reviewers_assigned_total = 'Reviewer assignments made on GitLab.',
   wheel_gitlab_errors_total = 'GitLab write or lookup failures, by call and error kind.',
   wheel_discord_posts_total = 'Discord messages posted.',
