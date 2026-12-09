@@ -1,0 +1,191 @@
+--!strict
+local bot = require '../src/bot'
+local config = require '../src/config'
+local gitlab = require '../src/gitlab'
+local http = require '../src/http'
+local links = require '../src/links'
+local metrics = require '../src/metrics'
+local roster = require '../src/roster'
+local state = require '../src/state'
+local fakes = require './fakes'
+
+local M = {}
+
+M.T0 = state.parseTime '2026-12-09T09:00:00Z' :: number
+M.Role = '900'
+
+M.Config = table.concat({
+  '[gitlab]',
+  'project = "OpenMW/openmw"',
+  'skip_labels = ["no-wheel"]',
+  '[discord]',
+  'guild_id = "1"',
+  'channel_id = "2"',
+  'role_id = "900"',
+  '[backlog]',
+  'weekday = "wednesday"',
+  'time = "12:00"',
+  'stale_days = 30',
+  'count = 2',
+}, '\n')
+
+M.People = {
+  { 'alice', 1, 40, 'd1' },
+  { 'bob', 2, 30, 'd2' },
+  { 'carol', 3, 40, 'd3' },
+  { 'dan', 4, 30, 'd4' },
+}
+
+export type GitLabFake = {
+  mrs: { [number]: { [string]: any } },
+  opened: { number },
+  stale: { number },
+  users: { [string]: number },
+  levels: { [number]: number },
+  notes: { { iid: number, body: string } },
+  puts: number,
+  putStatus: number?,
+  putErr: string?,
+  rejectIds: { number },
+  listStatus: number?,
+  transport: http.Transport,
+}
+
+function M.gitlab(): GitLabFake
+  local g = {
+    mrs = {}, opened = {}, stale = {}, users = {}, levels = {}, notes = {}, puts = 0,
+    rejectIds = {},
+  } :: GitLabFake
+  for _, p in M.People do
+    g.users[p[1] :: string] = p[2] :: number
+    g.levels[p[2] :: number] = p[3] :: number
+  end
+  g.transport = function(request: http.Request): (http.Response?, string?)
+    local url = request.url
+    local path = url:match '^https?://[^/]+(/[^?]*)' or ''
+    local query = url:match '%?(.*)$' or ''
+    if request.method == 'GET' and path:match '/merge_requests$' then
+      if g.listStatus then return fakes.response(g.listStatus, {}), nil end
+      local which = if query:find('updated_before', 1, true) then g.stale else g.opened
+      local list = {}
+      for _, iid in which do table.insert(list, g.mrs[iid]) end
+      return fakes.response(200, list), nil
+    end
+    local iid = tonumber(path:match '/merge_requests/(%d+)$')
+    if iid and request.method == 'GET' then
+      local mr = g.mrs[iid]
+      return fakes.response(if mr then 200 else 404, mr or {}), nil
+    end
+    if iid and request.method == 'PUT' then
+      g.puts += 1
+      if g.putErr then return nil, g.putErr end
+      if g.putStatus then return fakes.response(g.putStatus, {}), nil end
+      local mr = g.mrs[iid]
+      local reviewers = {}
+      for _, id in ((request.json :: any).reviewer_ids :: { number }) do
+        if not table.find(g.rejectIds, id) then
+          local name = '?'
+          for n, uid in g.users do
+            if uid == id then name = n end
+          end
+          table.insert(reviewers, { id = id, username = name })
+        end
+      end
+      mr.reviewers = reviewers
+      return fakes.response(200, mr), nil
+    end
+    local noteIid = tonumber(path:match '/merge_requests/(%d+)/notes$')
+    if noteIid and request.method == 'POST' then
+      table.insert(g.notes, { iid = noteIid, body = (request.json :: any).body })
+      return fakes.response(201, {}), nil
+    end
+    if path:match '/users$' then
+      local name = query:match 'username=([^&]+)' or ''
+      local id = g.users[name:lower()]
+      return fakes.response(200, if id then { { id = id, username = name:lower() } } else {}), nil
+    end
+    local memberId = tonumber(path:match '/members/all/(%d+)$')
+    if memberId then
+      local level = g.levels[memberId]
+      if not level then return fakes.response(404, {}), nil end
+      return fakes.response(200, { id = memberId, access_level = level }), nil
+    end
+    return fakes.response(404, {}), nil
+  end
+  return g
+end
+
+function M.addMr(g: GitLabFake, iid: number, createdAt: string, extra: { [string]: unknown }?)
+  g.mrs[iid] = fakes.mr(iid, createdAt, extra)
+end
+
+export type World = {
+  cfg: config.Config,
+  gl: GitLabFake,
+  dc: fakes.FakeDiscord,
+  links: links.Links,
+  linkSaves: number,
+  roster: roster.Roster,
+  bot: bot.Bot,
+  metrics: metrics.Metrics,
+  state: state.State,
+  clock: number,
+  reports: { string },
+  saves: number,
+}
+
+function M.new(options: { [string]: any }?): World
+  local opts: { [string]: any } = options or {}
+  local cfg = config.parse(opts.toml or M.Config)
+  local gl = M.gitlab()
+  local members: { [string]: { string } } = {}
+  local linked = links.empty()
+  for _, p in M.People do
+    members[p[4] :: string] = { M.Role }
+    linked.byDiscord[p[4] :: string] = { gitlab = p[1] :: string, gitlabId = p[2] :: number }
+  end
+  if opts.unlinked then linked = links.empty() end
+  local dc = fakes.discord(members)
+  local m = metrics.new(cfg.gitlab.pollSeconds)
+  local w = { cfg = cfg, gl = gl, dc = dc, links = linked, linkSaves = 0, metrics = m, clock = opts.clock or M.T0, reports = {}, saves = 0 } :: World
+  local function now(): number return w.clock end
+  local client = gitlab.new(gl.transport, cfg.gitlab.baseUrl, cfg.gitlab.project, 'tok', now)
+  w.roster = roster.new {
+    links = linked,
+    saveLinks = function() w.linkSaves += 1 end,
+    discord = dc,
+    gitlab = client,
+    guildId = cfg.discord.guildId,
+    roleId = cfg.discord.roleId,
+    metrics = m,
+    now = now,
+  }
+  local s = opts.state or state.fresh(M.T0)
+  if opts.primed ~= false then s.primed = true end
+  w.state = s
+  w.bot = bot.new {
+    config = cfg,
+    roster = w.roster,
+    links = linked,
+    gitlab = client,
+    discord = if opts.dryRun then nil else dc,
+    metrics = m,
+    rng = fakes.firstRng(),
+    now = now,
+    state = s,
+    save = function(_s) w.saves += 1; return true, nil end,
+    dryRun = opts.dryRun == true,
+    report = function(line) table.insert(w.reports, line) end,
+  }
+  return w
+end
+
+function M.content(post: { [string]: unknown }): string
+  return post.content :: string
+end
+
+function M.has(text: string, needle: string): boolean
+  return text:find(needle, 1, true) ~= nil
+end
+
+return M

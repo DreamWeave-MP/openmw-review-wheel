@@ -1,0 +1,261 @@
+--!strict
+local test = require '@jess/test'
+local discord = require '../src/discord'
+local metrics = require '../src/metrics'
+local state = require '../src/state'
+local world = require './world'
+local expect = test.expect
+local suite = test.new()
+
+local has, content = world.has, world.content
+
+suite.describe('first start', function()
+  suite.it('records the backlog without spinning for it', function()
+    local w = world.new { primed = false }
+    world.addMr(w.gl, 1, '2026-12-09T08:58:00Z')
+    w.gl.opened = { 1 }
+    w.bot:tick()
+    expect(w.gl.puts).toBe(0)
+    expect(#w.dc.posts).toBe(0)
+    expect(w.state.primed).toBe(true)
+    expect(w.state.seen[1] ~= nil).toBe(true)
+  end)
+end)
+
+suite.describe('a new MR', function()
+  suite.it('picks one maintainer and one developer, assigns, notes, and posts once', function()
+    local w = world.new()
+    world.addMr(w.gl, 5749, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 5749 }
+    w.bot:tick()
+    local reviewers = w.gl.mrs[5749].reviewers
+    expect(#reviewers).toBe(2)
+    expect(reviewers[1].username).toBe 'alice'
+    expect(reviewers[2].username).toBe 'bob'
+    expect(#w.gl.notes).toBe(1)
+    expect(has(w.gl.notes[1].body, '@alice and @bob')).toBe(true)
+    expect(#w.dc.posts).toBe(1)
+    local text = content(w.dc.posts[1])
+    expect(has(text, '<@d1> (maintainer)')).toBe(true)
+    expect(has(text, '<@d2> (developer)')).toBe(true)
+    expect((w.dc.posts[1].allowed_mentions :: any).users).toEqual { 'd1', 'd2' }
+
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(1)
+    expect(w.gl.puts).toBe(1)
+  end)
+
+  suite.it('never picks the author, and lets the last winners sit out', function()
+    local w = world.new()
+    world.addMr(w.gl, 10, '2026-12-09T09:01:00Z', { author = { id = 1, username = 'alice' } })
+    world.addMr(w.gl, 11, '2026-12-09T09:02:00Z')
+    w.gl.opened = { 10, 11 }
+    w.bot:tick()
+    expect(w.gl.mrs[10].reviewers[1].username).toBe 'carol'
+    expect(w.gl.mrs[10].reviewers[2].username).toBe 'bob'
+    expect(w.gl.mrs[11].reviewers[1].username).toBe 'alice'
+    expect(w.gl.mrs[11].reviewers[2].username).toBe 'dan'
+  end)
+
+  suite.it('only puts people with the role and a link on the wheel', function()
+    local w = world.new()
+    w.dc.members.d1 = {}
+    w.links.byDiscord.d3 = nil
+    world.addMr(w.gl, 12, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 12 }
+    w.bot:tick()
+    local names = { w.gl.mrs[12].reviewers[1].username, w.gl.mrs[12].reviewers[2].username }
+    expect(names).toEqual { 'bob', 'dan' }
+    expect(has(content(w.dc.posts[1]), 'maintainer, as fallback')).toBe(true)
+    expect(has(metrics.render(w.metrics), 'wheel_slot_fallbacks_total{slot="maintainer"} 1')).toBe(true)
+  end)
+
+  suite.it('unlinks someone who left the server', function()
+    local w = world.new()
+    w.dc.members.d4 = nil
+    world.addMr(w.gl, 13, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 13 }
+    w.bot:tick()
+    expect(w.links.byDiscord.d4).toBeNil()
+    expect(w.linkSaves).toBe(1)
+  end)
+
+  suite.it('skips drafts and opted-out labels, and counts why', function()
+    local w = world.new()
+    world.addMr(w.gl, 20, '2026-12-09T09:01:00Z', { draft = true })
+    world.addMr(w.gl, 21, '2026-12-09T09:01:00Z', { labels = { 'No-Wheel' } })
+    w.gl.opened = { 20, 21 }
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(0)
+    local text = metrics.render(w.metrics)
+    expect(has(text, 'wheel_mrs_skipped_total{reason="draft"} 1')).toBe(true)
+    expect(has(text, 'wheel_mrs_skipped_total{reason="label"} 1')).toBe(true)
+  end)
+
+  suite.it('retries a transient GitLab failure without moving the cursor past it', function()
+    local w = world.new()
+    world.addMr(w.gl, 30, '2026-12-09T09:05:00Z')
+    w.gl.opened = { 30 }
+    w.gl.putStatus = 502
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(0)
+    expect(w.state.seen[30]).toBeNil()
+    expect(w.state.cursor).toBe(world.T0 + 300)
+    w.gl.putStatus = nil
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(1)
+    expect(w.state.seen[30] ~= nil).toBe(true)
+  end)
+
+  suite.it('gives up after three transient failures', function()
+    local w = world.new()
+    world.addMr(w.gl, 32, '2026-12-09T09:05:00Z')
+    w.gl.opened = { 32 }
+    w.gl.putErr = 'network:timeout'
+    for _ = 1, 3 do w.bot:tick() end
+    expect(w.state.seen[32] ~= nil).toBe(true)
+    expect(has(metrics.render(w.metrics), 'reason="gave_up"')).toBe(true)
+  end)
+
+  suite.it('does not announce a reviewer GitLab refused', function()
+    local w = world.new()
+    world.addMr(w.gl, 33, '2026-12-09T09:05:00Z')
+    w.gl.opened = { 33 }
+    w.gl.rejectIds = { 2 }
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(0)
+    expect(w.state.seen[33] ~= nil).toBe(true)
+    expect(has(metrics.render(w.metrics), 'kind="reviewerrejected"')).toBe(true)
+  end)
+
+  suite.it('writes nothing on a dry run', function()
+    local w = world.new { dryRun = true }
+    world.addMr(w.gl, 40, '2026-12-09T09:05:00Z')
+    w.gl.opened = { 40 }
+    w.bot:tick()
+    expect(w.gl.puts).toBe(0)
+    expect(#w.gl.notes).toBe(0)
+    expect(#w.dc.posts).toBe(0)
+    expect(w.reports[1]).toBe 'dry run: new !40 -> alice (maintainer), bob (developer) (4 eligible)'
+  end)
+
+  suite.it('counts a failed poll and saves nothing', function()
+    local w = world.new()
+    w.gl.listStatus = 503
+    w.bot:tick()
+    expect(has(metrics.render(w.metrics), 'wheel_poll_errors_total{kind="status:503"} 1')).toBe(true)
+    expect(w.saves).toBe(0)
+  end)
+end)
+
+suite.describe('backlog', function()
+  local function staleWorld(): any
+    local w = world.new()
+    for iid = 100, 104 do world.addMr(w.gl, iid, '2026-09-01T00:00:00Z') end
+    w.gl.mrs[101].reviewers = { { id = 3, username = 'carol' } }
+    w.gl.mrs[102].draft = true
+    w.gl.stale = { 100, 101, 102, 103, 104 }
+    return w
+  end
+
+  suite.it('waits for its time', function()
+    local w = staleWorld()
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(0)
+  end)
+
+  suite.it('spins for `count` stale, unreviewed, non-draft MRs once the time comes', function()
+    local w = staleWorld()
+    w.clock = state.parseTime '2026-12-09T12:00:30Z' :: number
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(2)
+    expect(has(content(w.dc.posts[1]), 'Backlog wheel')).toBe(true)
+    expect(has(content(w.dc.posts[1]), 'waited 99 days')).toBe(true)
+    for _, iid in { 101, 102 } do expect(#(w.gl.mrs[iid].reviewers :: { any }) <= 1).toBe(true) end
+    expect(w.state.lastBacklog).toBe(w.clock)
+    w.clock += 3600
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(2)
+    w.clock = state.parseTime '2026-12-16T12:00:00Z' :: number
+    w.bot:tick()
+    expect(#w.dc.posts).toBe(3)
+  end)
+
+  suite.it('runs once after downtime, not once per missed week', function()
+    local w = staleWorld()
+    w.clock = state.parseTime '2027-01-20T13:00:00Z' :: number
+    w.bot:tick()
+    w.bot:tick()
+    expect(has(metrics.render(w.metrics), 'wheel_backlog_runs_total 1')).toBe(true)
+  end)
+end)
+
+suite.describe('declining', function()
+  local function assigned(): any
+    local w = world.new()
+    world.addMr(w.gl, 50, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 50 }
+    w.bot:tick()
+    return w
+  end
+
+  suite.it('takes the decliner off and spins again for their slot', function()
+    local w = assigned()
+    local reply = w.bot:decline('d1', discord.declineId(50, {}))
+    expect(reply).toBe "You're off !50. The wheel spun again and picked <@d3>."
+    local names = {}
+    for _, r in w.gl.mrs[50].reviewers do table.insert(names, r.username) end
+    expect(names).toEqual { 'bob', 'carol' }
+    local post = w.dc.posts[2]
+    expect(has(content(post), 'passed on')).toBe(true)
+    expect(has(content(post), '<@d3> (maintainer)')).toBe(true)
+    local _, declined = discord.parseDeclineId((post.components :: any)[1].components[1].custom_id)
+    expect(declined).toEqual { 1 }
+    expect(has(w.gl.notes[2].body, '@alice passed')).toBe(true)
+  end)
+
+  suite.it('leaves out everyone who already passed', function()
+    local w = assigned()
+    w.bot:decline('d1', discord.declineId(50, {}))
+    local reply = w.bot:decline('d3', discord.declineId(50, { 1 }))
+    expect(reply).toBe "You're off !50. The wheel spun again and picked <@d4>."
+  end)
+
+  suite.it('only lets a current reviewer press it', function()
+    local w = assigned()
+    expect(w.bot:decline('d4', discord.declineId(50, {}))).toBe "You're not a reviewer on !50, so there's nothing to pass on."
+    expect(w.bot:decline('stranger', discord.declineId(50, {}))).toBe 'Only the people the wheel picked for !50 can pass it on.'
+    expect(#w.dc.posts).toBe(1)
+  end)
+
+  suite.it('says so when nobody is left', function()
+    local w = assigned()
+    for _, id in { 'd3', 'd4' } do w.dc.members[id] = {} end
+    w.clock += 301
+    local reply = w.bot:decline('d1', discord.declineId(50, {}))
+    expect(reply).toBe "You're off !50. Nobody else is on the wheel for it right now."
+    expect(#w.gl.mrs[50].reviewers).toBe(1)
+  end)
+
+  suite.it('does nothing on a merged MR', function()
+    local w = assigned()
+    w.gl.mrs[50].state = 'merged'
+    expect(w.bot:decline('d1', discord.declineId(50, {}))).toBe "!50 is merged now, so there's nothing to pass on."
+  end)
+end)
+
+suite.describe('privacy', function()
+  suite.it('keeps no usernames or Discord ids in metrics or state', function()
+    local w = world.new()
+    world.addMr(w.gl, 60, '2026-12-09T09:01:00Z')
+    w.gl.opened = { 60 }
+    w.bot:tick()
+    w.bot:decline('d1', discord.declineId(60, {}))
+    local text = metrics.render(w.metrics) .. state.encode(w.state)
+    for _, needle in { 'alice', 'bob', 'carol', 'dan', 'author60', 'd1', 'd2', 'd3' } do
+      expect((text:find(needle, 1, true))).toBeNil()
+    end
+  end)
+end)
+
+return suite

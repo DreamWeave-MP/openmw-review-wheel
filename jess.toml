@@ -6,10 +6,12 @@ version = "0.1.0"
 jess_api = "1"
 include = ["src", "tests", "examples", "LICENSE"]
 tests = [
+  "tests/config.test.jsl",
   "tests/wheel.test.jsl",
   "tests/state.test.jsl",
   "tests/gitlab.test.jsl",
   "tests/discord.test.jsl",
   "tests/metrics.test.jsl",
+  "tests/bot.test.jsl",
   "tests/links.test.jsl",
 ]

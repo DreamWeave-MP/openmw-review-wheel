@@ -1,0 +1,68 @@
+--!strict
+local test = require '@jess/test'
+local config = require '../src/config'
+local world = require './world'
+local expect = test.expect
+local suite = test.new()
+
+local Minimal = '[gitlab]\nproject = "OpenMW/openmw"\n[discord]\nguild_id = "1"\nchannel_id = "2"\nrole_id = "3"\n'
+
+suite.describe('wheel.toml', function()
+  suite.it('fills defaults from a minimal file', function()
+    local c = config.parse(Minimal)
+    expect(c.gitlab.baseUrl).toBe 'https://gitlab.com'
+    expect(c.gitlab.pollSeconds).toBe(300)
+    expect(c.discord.roleId).toBe '3'
+    expect(c.discord.selfService).toBe(true)
+    expect(c.metrics.listen).toBeNil()
+    expect(c.backlog.enabled).toBe(true)
+    expect(c.backlog.weekday).toBe(1)
+    expect(c.backlog.minute).toBe(16 * 60)
+  end)
+
+  suite.it('defaults to one maintainer and one developer', function()
+    local c = config.parse(Minimal)
+    expect(#c.wheel.slots).toBe(2)
+    expect(c.wheel.slots[1]).toEqual { name = 'maintainer', minAccess = 40, maxAccess = 50 }
+    expect(c.wheel.slots[2]).toEqual { name = 'developer', minAccess = 30, maxAccess = 39 }
+  end)
+
+  suite.it('reads custom slots, a named maximum covering its whole tier', function()
+    local c = config.parse(Minimal .. '[[wheel.slot]]\nname = "anyone"\n[[wheel.slot]]\nname = "dev"\nmin_access = "developer"\nmax_access = "developer"\n')
+    expect(c.wheel.slots[1]).toEqual { name = 'anyone', minAccess = 0, maxAccess = 50 }
+    expect(c.wheel.slots[2]).toEqual { name = 'dev', minAccess = 30, maxAccess = 39 }
+    expect(function() config.parse(Minimal .. '[[wheel.slot]]\nname = "x"\nmin_access = "wizard"\n') end).toThrow()
+    expect(function() config.parse(Minimal .. '[[wheel.slot]]\nname = "x"\nmin_access = "owner"\nmax_access = "developer"\n') end).toThrow()
+  end)
+
+  suite.it('needs the guild, channel and role, as ids', function()
+    expect(function() config.parse '[gitlab]\nproject = "a/b"\n' end).toThrow()
+    expect(function() config.parse((Minimal:gsub('role_id = "3"', 'role_id = "Reviewers"'))) end).toThrow()
+  end)
+
+  suite.it('refuses a misspelled key instead of ignoring it', function()
+    expect(function() config.parse(Minimal .. '[backlog]\nstale_dayz = 3\n') end).toThrow()
+  end)
+
+  suite.it('checks the backlog schedule', function()
+    local c = config.parse(Minimal .. '[backlog]\nweekday = "Friday"\ntime = "09:30"\n')
+    expect(c.backlog.weekday).toBe(5)
+    expect(c.backlog.minute).toBe(570)
+    expect(function() config.parse(Minimal .. '[backlog]\nweekday = "someday"\n') end).toThrow()
+    expect(function() config.parse(Minimal .. '[backlog]\ntime = "25:00"\n') end).toThrow()
+  end)
+
+  suite.it('reads the test world and the shipped example', function()
+    expect(config.parse(world.Config).backlog.weekday).toBe(3)
+    if not jess.granted 'filesystem.read' then return end
+    local fs = require '@dream/fs'
+    local text = fs.readFileString 'examples/wheel.toml'
+    if text then
+      local c = config.parse(text)
+      expect(c.gitlab.project).toBe 'OpenMW/openmw'
+      expect(#c.wheel.slots).toBe(2)
+    end
+  end)
+end)
+
+return suite

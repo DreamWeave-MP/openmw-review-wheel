@@ -1,0 +1,324 @@
+--!strict
+local config = require './config'
+local discord = require './discord'
+local gitlab = require './gitlab'
+local http = require './http'
+local links = require './links'
+local metrics = require './metrics'
+local roster = require './roster'
+local state = require './state'
+local wheel = require './wheel'
+
+type Reviewer = config.Reviewer
+
+export type Deps = {
+  config: config.Config,
+  roster: roster.Roster,
+  links: links.Links,
+  gitlab: gitlab.Client,
+  discord: discord.Client?,
+  metrics: metrics.Metrics,
+  rng: wheel.Rng,
+  now: () -> number,
+  state: state.State,
+  save: (s: state.State) -> (boolean, string?),
+  dryRun: boolean,
+  report: (line: string) -> (),
+}
+
+export type Bot = {
+  deps: Deps,
+  recent: { string },
+  attempts: { [number]: number },
+  flavour: number,
+  tick: (self: Bot) -> (),
+  backlog: (self: Bot) -> (),
+  decline: (self: Bot, discordId: string, customId: string) -> string,
+}
+
+local M = {}
+
+M.OverlapSeconds = 15 * 60
+M.MaxAttempts = 3
+
+local function skipReason(cfg: config.Config, mr: gitlab.MergeRequest): string?
+  if cfg.gitlab.skipDrafts and mr.draft then return 'draft' end
+  if cfg.gitlab.skipBots and mr.authorIsBot then return 'bot_author' end
+  for _, l in mr.labels do
+    for _, s in cfg.gitlab.skipLabels do
+      if l:lower() == s:lower() then return 'label' end
+    end
+  end
+  return nil
+end
+
+local function countSlots(m: metrics.Metrics, spin: wheel.Spin, slots: { config.Slot })
+  for _, slot in slots do
+    local filled, fellBack = false, false
+    for _, label in spin.slots do
+      if label == slot.name then filled = true end
+      if label == `{slot.name}, as fallback` then fellBack = true end
+    end
+    if fellBack then
+      metrics.inc(m, 'wheel_slot_fallbacks_total', { slot = slot.name })
+    elseif not filled then
+      metrics.inc(m, 'wheel_slots_empty_total', { slot = slot.name })
+    end
+  end
+end
+
+local function post(bot: Bot, payload: { [string]: unknown })
+  local deps = bot.deps
+  local client = deps.discord
+  if not client then return end
+  local ok, err = client:createMessage(deps.config.discord.channelId, payload)
+  if ok then
+    metrics.inc(deps.metrics, 'wheel_discord_posts_total')
+  else
+    metrics.inc(deps.metrics, 'wheel_discord_errors_total', { call = 'post', kind = err or 'unknown' })
+  end
+end
+
+local function spinFor(bot: Bot, mr: gitlab.MergeRequest, kind: discord.SpinKind, waitedDays: number?): 'done' | 'retry'
+  local deps = bot.deps
+  local cfg = deps.config
+  local m = deps.metrics
+
+  local current, transient = deps.roster:current()
+  local eligible = wheel.eligible(current, mr.author, mr.reviewerNames)
+  if #eligible == 0 then
+    if transient then return 'retry' end
+    metrics.inc(m, 'wheel_spins_empty_total')
+    return 'done'
+  end
+
+  local spin = wheel.spin(eligible, cfg.wheel.slots, cfg.wheel.fallback, bot.recent, deps.rng)
+  if #spin.picked == 0 then
+    metrics.inc(m, 'wheel_spins_empty_total')
+    return 'done'
+  end
+  bot.flavour += 1
+
+  if deps.dryRun then
+    local names = {}
+    for i, r in spin.picked do table.insert(names, `{r.gitlab} ({spin.slots[i]})`) end
+    deps.report(`dry run: {kind} !{mr.iid} -> {table.concat(names, ', ')} ({#eligible} eligible)`)
+    wheel.remember(bot.recent, spin.picked, cfg.wheel.avoidRecent)
+    metrics.inc(m, 'wheel_spins_total', { kind = kind })
+    return 'done'
+  end
+
+  local ids = {}
+  for _, r in spin.picked do table.insert(ids, r.gitlabId) end
+  local ok, err = deps.gitlab:addReviewers(mr, ids)
+  if not ok then
+    local errKind = err or 'unknown'
+    metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'set_reviewers', kind = errKind })
+    return if http.transient(errKind) and kind == 'new' then 'retry' else 'done'
+  end
+  metrics.inc(m, 'wheel_reviewers_assigned_total', nil, #ids)
+  metrics.inc(m, 'wheel_spins_total', { kind = kind })
+  countSlots(m, spin, cfg.wheel.slots)
+  wheel.remember(bot.recent, spin.picked, cfg.wheel.avoidRecent)
+
+  if cfg.gitlab.comment then
+    local noted, noteErr = deps.gitlab:note(mr.iid, discord.gitlabNote(spin.picked, kind))
+    if not noted then metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'note', kind = noteErr or 'unknown' }) end
+  end
+  post(bot, discord.message {
+    mr = mr,
+    picked = spin.picked,
+    slots = spin.slots,
+    eligible = #eligible,
+    flavour = bot.flavour,
+    kind = kind,
+    waitedDays = waitedDays,
+  })
+  return 'done'
+end
+
+local function tick(bot: Bot)
+  local deps = bot.deps
+  local m = deps.metrics
+  local s = deps.state
+  metrics.inc(m, 'wheel_polls_total')
+
+  local since = s.cursor - M.OverlapSeconds
+  local list, err = deps.gitlab:listOpenedSince(state.formatTime(since))
+  if not list then
+    metrics.inc(m, 'wheel_poll_errors_total', { kind = err or 'unknown' })
+    return
+  end
+  metrics.pollOk(m, deps.now())
+
+  local newest = s.cursor
+  local oldestPending: number? = nil
+
+  if not s.primed then
+    for _, mr in list do
+      local created = state.parseTime(mr.createdAt)
+      if created then
+        s.seen[mr.iid] = created
+        if created > newest then newest = created end
+      end
+    end
+    s.primed = true
+  else
+    for _, mr in list do
+      local created = state.parseTime(mr.createdAt)
+      if created and created >= since and not s.seen[mr.iid] then
+        local reason = skipReason(deps.config, mr)
+        local outcome: 'done' | 'retry' = 'done'
+        if reason then
+          metrics.inc(m, 'wheel_mrs_skipped_total', { reason = reason })
+        else
+          outcome = spinFor(bot, mr, 'new')
+        end
+        if outcome == 'retry' then
+          bot.attempts[mr.iid] = (bot.attempts[mr.iid] or 0) + 1
+          if bot.attempts[mr.iid] >= M.MaxAttempts then
+            metrics.inc(m, 'wheel_mrs_skipped_total', { reason = 'gave_up' })
+            outcome = 'done'
+          else
+            oldestPending = math.min(oldestPending or created, created)
+          end
+        end
+        if outcome == 'done' then
+          metrics.inc(m, 'wheel_mrs_seen_total')
+          bot.attempts[mr.iid] = nil
+          s.seen[mr.iid] = created
+        end
+        if created > newest then newest = created end
+      end
+    end
+  end
+
+  s.cursor = math.max(s.cursor, if oldestPending then math.min(newest, oldestPending) else newest)
+  for iid, at in s.seen do
+    if at < s.cursor - 2 * M.OverlapSeconds then s.seen[iid] = nil end
+  end
+
+  local cfg = deps.config
+  if cfg.backlog.enabled and deps.now() >= state.nextScheduled(s.lastBacklog, cfg.backlog.weekday, cfg.backlog.minute) then
+    bot:backlog()
+  end
+
+  local saved, saveErr = deps.save(s)
+  if not saved then metrics.inc(m, 'wheel_state_errors_total', { kind = saveErr or 'unknown' }) end
+end
+
+local function backlog(bot: Bot)
+  local deps = bot.deps
+  local cfg = deps.config
+  local m = deps.metrics
+  local now = deps.now()
+  deps.state.lastBacklog = now
+  metrics.inc(m, 'wheel_backlog_runs_total')
+
+  local list, err = deps.gitlab:listStale(state.formatTime(now - cfg.backlog.staleDays * 86400), 300)
+  if not list then
+    metrics.inc(m, 'wheel_poll_errors_total', { kind = err or 'unknown' })
+    return
+  end
+  local pool = {}
+  for _, mr in list do
+    local reason = skipReason(cfg, mr)
+    if not reason and not (cfg.backlog.onlyUnreviewed and #mr.reviewerIds > 0) then table.insert(pool, mr) end
+  end
+  for _ = 1, math.min(cfg.backlog.count, #pool) do
+    local mr = table.remove(pool, deps.rng(1, #pool)) :: gitlab.MergeRequest
+    local updated = state.parseTime(mr.updatedAt) or now
+    spinFor(bot, mr, 'backlog', math.floor((now - updated) / 86400))
+  end
+end
+
+local function decline(bot: Bot, discordId: string, customId: string): string
+  local deps = bot.deps
+  local cfg = deps.config
+  local m = deps.metrics
+  local iid, declined = discord.parseDeclineId(customId)
+  if not iid then return "That button isn't one of mine." end
+
+  local link = deps.links.byDiscord[discordId]
+  if not link then return `Only the people the wheel picked for !{iid} can pass it on.` end
+
+  local mr, err = deps.gitlab:getMergeRequest(iid)
+  if not mr then
+    metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'get_mr', kind = err or 'unknown' })
+    return "GitLab didn't answer. Try again in a minute."
+  end
+  if mr.state ~= 'opened' then return `!{iid} is {mr.state} now, so there's nothing to pass on.` end
+  if not table.find(mr.reviewerIds, link.gitlabId) then
+    return `You're not a reviewer on !{iid}, so there's nothing to pass on.`
+  end
+
+  local level = deps.gitlab:accessLevel(link.gitlabId) or 0
+  local slot: config.Slot? = nil
+  for _, s in cfg.wheel.slots do
+    if level >= s.minAccess and level <= s.maxAccess then
+      slot = s
+      break
+    end
+  end
+  local slots = { slot or { name = 'reviewer', minAccess = 0, maxAccess = 50 } }
+
+  local passed = table.clone(declined)
+  table.insert(passed, link.gitlabId)
+  local remaining = {}
+  for _, id in mr.reviewerIds do
+    if id ~= link.gitlabId then table.insert(remaining, id) end
+  end
+
+  local current = deps.roster:current()
+  local eligible = wheel.eligible(current, mr.author, mr.reviewerNames, passed)
+  local spin = wheel.spin(eligible, slots, cfg.wheel.fallback, bot.recent, deps.rng)
+  local winner = spin.picked[1]
+  if winner then table.insert(remaining, winner.gitlabId) end
+
+  if deps.dryRun then
+    return `Dry run: you'd come off !{iid}{if winner then `, and {winner.gitlab} would be picked` else ''}.`
+  end
+
+  local ok, setErr = deps.gitlab:setReviewers(iid, remaining)
+  if not ok then
+    metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'set_reviewers', kind = setErr or 'unknown' })
+    if setErr == 'reviewerRejected' then
+      return `You're off !{iid}, but GitLab wouldn't take the next pick, so a maintainer may need to assign someone.`
+    end
+    return "GitLab wouldn't change the reviewers, so nothing changed. Try again later, or remove yourself on GitLab."
+  end
+  metrics.inc(m, 'wheel_declines_total')
+  if not winner then
+    if cfg.gitlab.comment then deps.gitlab:note(iid, `:ferris_wheel: @{link.gitlab} passed, and nobody else is on the wheel for this one right now.`) end
+    return `You're off !{iid}. Nobody else is on the wheel for it right now.`
+  end
+
+  bot.flavour += 1
+  metrics.inc(m, 'wheel_reviewers_assigned_total')
+  metrics.inc(m, 'wheel_spins_total', { kind = 'respin' })
+  wheel.remember(bot.recent, spin.picked, cfg.wheel.avoidRecent)
+  if cfg.gitlab.comment then
+    local noted, noteErr = deps.gitlab:note(iid, discord.gitlabNote(spin.picked, 'respin', link.gitlab))
+    if not noted then metrics.inc(m, 'wheel_gitlab_errors_total', { call = 'note', kind = noteErr or 'unknown' }) end
+  end
+  post(bot, discord.message {
+    mr = mr,
+    picked = spin.picked,
+    slots = spin.slots,
+    eligible = #eligible,
+    flavour = bot.flavour,
+    kind = 'respin',
+    declined = passed,
+  })
+  return `You're off !{iid}. The wheel spun again and picked <@{winner.discord}>.`
+end
+
+function M.new(deps: Deps): Bot
+  local bot = { deps = deps, recent = {}, attempts = {}, flavour = deps.rng(1, discord.flavours) } :: Bot
+  bot.tick = tick
+  bot.backlog = backlog
+  bot.decline = decline
+  return bot
+end
+
+return M
