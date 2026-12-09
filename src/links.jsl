@@ -1,0 +1,89 @@
+--!strict
+local json = require '@jess/json'
+
+export type Link = { gitlab: string, gitlabId: number }
+
+export type Links = {
+  byDiscord: { [string]: Link },
+}
+
+local M = {}
+
+M.Version = 1
+
+function M.empty(): Links
+  return { byDiscord = {} }
+end
+
+function M.count(links: Links): number
+  local n = 0
+  for _ in links.byDiscord do n += 1 end
+  return n
+end
+
+function M.discordFor(links: Links, gitlabId: number): string?
+  for discord, link in links.byDiscord do
+    if link.gitlabId == gitlabId then return discord end
+  end
+  return nil
+end
+
+function M.set(links: Links, discord: string, link: Link): string?
+  local previous = M.discordFor(links, link.gitlabId)
+  if previous and previous ~= discord then links.byDiscord[previous] = nil end
+  links.byDiscord[discord] = { gitlab = link.gitlab, gitlabId = link.gitlabId }
+  return if previous ~= discord then previous else nil
+end
+
+function M.remove(links: Links, discord: string): boolean
+  local had = links.byDiscord[discord] ~= nil
+  links.byDiscord[discord] = nil
+  return had
+end
+
+function M.encode(links: Links): string
+  local rows: { { any } } = {}
+  for discord, link in links.byDiscord do table.insert(rows, { discord, link.gitlabId, link.gitlab }) end
+  table.sort(rows, function(a: { any }, b: { any }): boolean return (a[1] :: string) < (b[1] :: string) end)
+  return json.encodeTable { version = M.Version, links = rows } .. '\n'
+end
+
+function M.decode(text: string): (Links?, string?)
+  local ok, doc = pcall(function(): unknown return json.decode(text) end)
+  if not ok or type(doc) ~= 'table' then return nil, 'links file is not JSON' end
+  local t = doc :: { [string]: unknown }
+  if t.version ~= M.Version then return nil, 'links file has an unknown version' end
+  local out = M.empty()
+  if type(t.links) == 'table' then
+    for _, row in t.links :: { unknown } do
+      if type(row) == 'table' then
+        local r = row :: { unknown }
+        if type(r[1]) == 'string' and type(r[2]) == 'number' and type(r[3]) == 'string' then
+          out.byDiscord[r[1] :: string] = { gitlabId = r[2] :: number, gitlab = r[3] :: string }
+        end
+      end
+    end
+  end
+  return out, nil
+end
+
+function M.load(path: string): Links
+  local fs = require '@dream/fs'
+  local text, message, kind = fs.readFileString(path)
+  if not text then
+    if kind == 'notFound' then return M.empty() end
+    error(`links: cannot read {path}: {kind or message}`, 0)
+  end
+  local links, why = M.decode(text)
+  if not links then error(`links: {path}: {why}`, 0) end
+  return links
+end
+
+function M.save(path: string, links: Links): (boolean, string?)
+  local fs = require '@dream/fs'
+  local n, _message, kind = fs.writeFile(path, M.encode(links), { atomic = true, createParents = true, mode = 384 })
+  if not n then return false, kind or 'other' end
+  return true, nil
+end
+
+return M

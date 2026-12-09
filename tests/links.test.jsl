@@ -1,0 +1,42 @@
+--!strict
+local test = require '@jess/test'
+local links = require '../src/links'
+local expect = test.expect
+local suite = test.new()
+
+suite.describe('links', function()
+  suite.it('round-trips, holding only the ids and the username', function()
+    local l = links.empty()
+    links.set(l, '111', { gitlab = 'alice', gitlabId = 1 })
+    links.set(l, '222', { gitlab = 'bob', gitlabId = 2 })
+    local text = links.encode(l)
+    expect(text).toBe '{"links":[["111",1,"alice"],["222",2,"bob"]],"version":1}\n'
+    expect((links.decode(text))).toEqual(l)
+    expect(links.count(l)).toBe(2)
+  end)
+
+  suite.it('gives a GitLab account to one Discord user only', function()
+    local l = links.empty()
+    links.set(l, '111', { gitlab = 'alice', gitlabId = 1 })
+    local displaced = links.set(l, '999', { gitlab = 'alice', gitlabId = 1 })
+    expect(displaced).toBe '111'
+    expect(l.byDiscord['111']).toBeNil()
+    expect(links.discordFor(l, 1)).toBe '999'
+    expect(links.set(l, '999', { gitlab = 'alice', gitlabId = 1 })).toBeNil()
+  end)
+
+  suite.it('erases', function()
+    local l = links.empty()
+    links.set(l, '111', { gitlab = 'alice', gitlabId = 1 })
+    expect(links.remove(l, '111')).toBe(true)
+    expect(links.remove(l, '111')).toBe(false)
+    expect(links.count(l)).toBe(0)
+  end)
+
+  suite.it('refuses a file it did not write', function()
+    expect((links.decode '{"links": []}')).toBeNil()
+    expect((links.decode 'nope')).toBeNil()
+  end)
+end)
+
+return suite
