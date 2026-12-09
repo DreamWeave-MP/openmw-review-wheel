@@ -4,5 +4,8 @@ manifest_version = 1
 id = "org.dreamweave.openmw-review-wheel"
 version = "0.1.0"
 jess_api = "1"
-include = ["src", "examples", "LICENSE"]
-tests = []
+include = ["src", "tests", "examples", "LICENSE"]
+tests = [
+  "tests/gitlab.test.jsl",
+  "tests/discord.test.jsl",
+]

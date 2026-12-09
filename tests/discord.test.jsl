@@ -1,0 +1,157 @@
+--!strict
+local test = require '@jess/test'
+local config = require '../src/config'
+local discord = require '../src/discord'
+local gitlab = require '../src/gitlab'
+local http = require '../src/http'
+local fakes = require './fakes'
+local expect = test.expect
+local suite = test.new()
+
+local mr = assert(gitlab.parseMergeRequest(fakes.mr(5749, '2026-12-09T09:00:00Z', { title = 'Fix [lua] @everyone <@1> crash' })))
+local picked: { config.Reviewer } = {
+  { gitlab = 'alice', gitlabId = 1, discord = '111', accessLevel = 40 },
+  { gitlab = 'carol', gitlabId = 3, discord = '333', accessLevel = 30 },
+}
+local naps: { number } = {}
+local function sleep(ms: number) table.insert(naps, ms) end
+
+local function spin(kind: discord.SpinKind?, declined: { number }?): { [string]: unknown }
+  return discord.message {
+    mr = mr, picked = picked, slots = { 'maintainer', 'developer' }, eligible = 4, flavour = 1,
+    kind = kind or 'new', declined = declined, waitedDays = 40,
+  }
+end
+
+suite.describe('message', function()
+  suite.it('pings only the winners, naming their slots', function()
+    local p = spin()
+    local content = p.content :: string
+    expect(content:find('<@111> (maintainer) and <@333> (developer)', 1, true) ~= nil).toBe(true)
+    expect((p.allowed_mentions :: any).users).toEqual { '111', '333' }
+    expect((p.allowed_mentions :: any).parse).toEqual {}
+  end)
+
+  suite.it('defuses mentions and markdown in the title', function()
+    local content = spin().content :: string
+    expect((content:find('@everyone', 1, true))).toBeNil()
+    expect((content:find('<@1>', 1, true))).toBeNil()
+    expect(content:find('\\[lua\\]', 1, true) ~= nil).toBe(true)
+    expect(content:find('(<https://gitlab.com/OpenMW/openmw/-/merge_requests/5749>)', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('stays well under 2000 characters with a huge title', function()
+    local long = assert(gitlab.parseMergeRequest(fakes.mr(1, '2026-12-09T09:00:00Z', { title = string.rep('x', 5000) })))
+    local p = discord.message { mr = long, picked = picked, slots = {}, eligible = 2, flavour = 1, kind = 'new' }
+    expect(#(p.content :: string) < 600).toBe(true)
+  end)
+
+  suite.it('says what kind of spin it is', function()
+    expect(((spin 'backlog').content :: string):find('waited 40 days', 1, true) ~= nil).toBe(true)
+    expect(((spin 'respin').content :: string):find('passed on', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('carries a decline button with a nonce under 25 characters', function()
+    local p = spin('respin', { 7, 8 })
+    local button = (p.components :: any)[1].components[1]
+    expect(button.custom_id).toBe 'wheel:decline:5749:7.8'
+    expect(#(p.nonce :: string) <= 25).toBe(true)
+  end)
+
+  suite.it('names GitLab users with @ in the note', function()
+    expect(discord.gitlabNote(picked, 'new'):find('@alice and @carol', 1, true) ~= nil).toBe(true)
+    expect(discord.gitlabNote(picked, 'respin', 'bob'):find('@bob passed', 1, true) ~= nil).toBe(true)
+  end)
+end)
+
+suite.describe('decline ids', function()
+  suite.it('round-trip', function()
+    local iid, declined = discord.parseDeclineId(discord.declineId(12, { 1, 22, 333 }))
+    expect(iid).toBe(12)
+    expect(declined).toEqual { 1, 22, 333 }
+    expect((discord.parseDeclineId 'something else')).toBeNil()
+  end)
+
+  suite.it('stay within 100 characters, dropping the oldest passes', function()
+    local many = {}
+    for i = 1, 20 do table.insert(many, 10000000 + i) end
+    local id = discord.declineId(99999, many)
+    expect(#id <= 100).toBe(true)
+    local _, declined = discord.parseDeclineId(id)
+    expect(declined[#declined]).toBe(10000020)
+  end)
+end)
+
+suite.describe('client', function()
+  local function client(answers: { http.Response }): (discord.Client, { http.Request })
+    local seen: { http.Request } = {}
+    local calls = 0
+    local function transport(r: http.Request): (http.Response?, string?)
+      table.insert(seen, r)
+      calls += 1
+      return answers[math.min(calls, #answers)], nil
+    end
+    return discord.client(transport, 'https://discord.com/api/v10', 'tok', sleep), seen
+  end
+
+  suite.it('posts with the bot token and an enforced nonce', function()
+    local c, seen = client { fakes.response(200, { id = '1' }) }
+    expect((c:createMessage('42', spin()))).toBe(true)
+    expect(seen[1].url).toBe 'https://discord.com/api/v10/channels/42/messages'
+    expect((seen[1].headers :: any).authorization).toBe 'Bot tok'
+    expect((seen[1].json :: any).enforce_nonce).toBe(true)
+  end)
+
+  suite.it('answers interactions without the bot token', function()
+    local c, seen = client { fakes.response(204) }
+    expect((c:respond('9', 'itok', { type = 5 }))).toBe(true)
+    expect(seen[1].url).toBe 'https://discord.com/api/v10/interactions/9/itok/callback'
+    expect(seen[1].headers).toBeNil()
+  end)
+
+  suite.it('reads roles, and knows when someone left', function()
+    local c = client { fakes.response(200, { roles = { '900', '901' } }) }
+    local member = c:getMember('1', '2')
+    expect(member and member.roles).toEqual { '900', '901' }
+    local gone = client { fakes.response(404, { code = 10007 }) }
+    local none, err = gone:getMember('1', '2')
+    expect(none).toBeNil()
+    expect(err).toBe 'unknownMember'
+  end)
+
+  suite.it('waits out a short 429 and retries', function()
+    table.clear(naps)
+    local c, seen = client { fakes.response(429, { retry_after = 1.5 }), fakes.response(200, { id = '1' }) }
+    expect((c:createMessage('42', spin()))).toBe(true)
+    expect(#seen).toBe(2)
+    expect(naps).toEqual { 1500 }
+  end)
+
+  suite.it('gives up on a long 429 instead of hanging', function()
+    table.clear(naps)
+    local c = client { fakes.response(429, { retry_after = 3600 }) }
+    local ok, err = c:createMessage('42', spin())
+    expect(ok).toBe(false)
+    expect(err).toBe 'status:429'
+    expect(#naps).toBe(0)
+  end)
+
+  suite.it('does not retry a 403', function()
+    local c, seen = client { fakes.response(403, {}) }
+    local ok, err = c:createMessage('42', spin())
+    expect(ok).toBe(false)
+    expect(err).toBe 'status:403'
+    expect(#seen).toBe(1)
+  end)
+
+  suite.it('registers one guild command, with join and leave only when self-service is on', function()
+    local with = discord.commands(true) :: any
+    local without = discord.commands(false) :: any
+    expect(with[1].name).toBe 'wheel'
+    expect(#with[1].options).toBe(5)
+    expect(#without[1].options).toBe(3)
+    expect(with[1].options[1].options[1].name).toBe 'gitlab'
+  end)
+end)
+
+return suite

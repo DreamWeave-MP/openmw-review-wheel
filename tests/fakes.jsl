@@ -1,0 +1,100 @@
+--!strict
+local json = require '@jess/json'
+local discord = require '../src/discord'
+local http = require '../src/http'
+
+export type Route = { method: string, pattern: string, status: number, body: unknown?, headers: { [string]: string }?, err: string? }
+
+export type Fake = {
+  requests: { http.Request },
+  routes: { Route },
+  transport: http.Transport,
+}
+
+local M = {}
+
+function M.response(status: number, body: unknown?, headers: { [string]: string }?): http.Response
+  local text = if body == nil then '' elseif type(body) == 'string' then body else json.encodeTable(body)
+  return { status = status, headers = headers or {}, body = buffer.fromstring(text) }
+end
+
+function M.new(routes: { Route }): Fake
+  local fake = { requests = {}, routes = routes } :: Fake
+  fake.transport = function(request: http.Request): (http.Response?, string?)
+    table.insert(fake.requests, request)
+    for i, r in fake.routes do
+      if r.method == request.method and request.url:find(r.pattern) then
+        if r.err then return nil, r.err end
+        return M.response(r.status, r.body, r.headers), nil
+      end
+    end
+    return M.response(404, { message = 'no route' }), nil
+  end
+  return fake
+end
+
+function M.mr(iid: number, createdAt: string, extra: { [string]: unknown }?): { [string]: unknown }
+  local t: { [string]: unknown } = {
+    iid = iid,
+    title = `MR {iid}`,
+    web_url = `https://gitlab.com/OpenMW/openmw/-/merge_requests/{iid}`,
+    created_at = createdAt,
+    updated_at = createdAt,
+    state = 'opened',
+    draft = false,
+    labels = {},
+    author = { id = 9000 + iid, username = `author{iid}`, bot = false },
+    reviewers = {},
+  }
+  for k, v in extra or {} do t[k] = v end
+  return t
+end
+
+export type FakeDiscord = discord.Client & {
+  members: { [string]: { string } },
+  posts: { { [string]: unknown } },
+  roleChanges: { { user: string, on: boolean } },
+  responses: { { [string]: unknown } },
+  edits: { string },
+  failPosts: string?,
+}
+
+function M.discord(members: { [string]: { string } }): FakeDiscord
+  local d = { members = members, posts = {}, roleChanges = {}, responses = {}, edits = {} } :: any
+  function d.createMessage(self: any, _channel: string, payload: { [string]: unknown }): (boolean, string?)
+    if self.failPosts then return false, self.failPosts end
+    table.insert(self.posts, payload)
+    return true, nil
+  end
+  function d.getMember(self: any, _guild: string, user: string): (discord.Member?, string?)
+    local roles = self.members[user]
+    if not roles then return nil, 'unknownMember' end
+    return { roles = table.clone(roles) }, nil
+  end
+  function d.setRole(self, _guild, user, role, on)
+    table.insert(self.roleChanges, { user = user, on = on })
+    local roles = self.members[user] or {}
+    self.members[user] = roles
+    local at = table.find(roles, role)
+    if on and not at then table.insert(roles, role) end
+    if not on and at then table.remove(roles, at) end
+    return true, nil
+  end
+  function d.applicationId(_self) return 'app', nil end
+  function d.registerCommands(_self) return true, nil end
+  function d.respond(self, _id, _token, payload)
+    table.insert(self.responses, payload)
+    return true, nil
+  end
+  function d.editResponse(self, _app, _token, payload)
+    table.insert(self.edits, payload.content :: string)
+    return true, nil
+  end
+  return d
+end
+
+function M.firstRng(): (number, number) -> number
+  return function(low: number, _high: number): number return low end
+end
+
+return M

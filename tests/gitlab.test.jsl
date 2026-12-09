@@ -1,0 +1,109 @@
+--!strict
+local test = require '@jess/test'
+local gitlab = require '../src/gitlab'
+local json = require '@jess/json'
+local fakes = require './fakes'
+local expect = test.expect
+local suite = test.new()
+
+local function client(routes)
+  local fake = fakes.new(routes)
+  return gitlab.new(fake.transport, 'https://gitlab.com', 'OpenMW/openmw', 'glpat-secret'), fake
+end
+
+suite.describe('listing', function()
+  suite.it('asks for opened MRs since a time, oldest first, with the token in a header', function()
+    local c, fake = client {
+      { method = 'GET', pattern = '/merge_requests%?', status = 200, body = { fakes.mr(1, '2026-12-09T09:00:00Z'), { iid = 'junk' } } },
+    }
+    local list = c:listOpenedSince '2026-12-09T08:00:00Z'
+    expect(list and #list).toBe(1)
+    local url = fake.requests[1].url
+    expect(url:find('/api/v4/projects/OpenMW%2Fopenmw/merge_requests', 1, true) ~= nil).toBe(true)
+    expect(url:find('state=opened', 1, true) ~= nil).toBe(true)
+    expect(url:find('created_after=2026-12-09T08%3A00%3A00Z', 1, true) ~= nil).toBe(true)
+    expect((url:find('glpat', 1, true))).toBeNil()
+    expect((fake.requests[1].headers :: any)['private-token']).toBe 'glpat-secret'
+  end)
+
+  suite.it('reports a status as a kind, never the body', function()
+    local c = client { { method = 'GET', pattern = '/merge_requests', status = 401, body = { message = 'personal stuff' } } }
+    local list, err = c:listOpenedSince '2026-12-09T08:00:00Z'
+    expect(list).toBeNil()
+    expect(err).toBe 'status:401'
+  end)
+
+  suite.it('reads drafts, labels, authors and reviewers', function()
+    local mr = gitlab.parseMergeRequest(fakes.mr(7, '2026-12-09T09:00:00Z', {
+      draft = true,
+      labels = { 'lua' },
+      author = { id = 1, username = 'someone', bot = true },
+      reviewers = { { id = 55, username = 'r1' } },
+    }))
+    assert(mr)
+    expect(mr.draft).toBe(true)
+    expect(mr.authorIsBot).toBe(true)
+    expect(mr.labels).toEqual { 'lua' }
+    expect(mr.reviewerIds).toEqual { 55 }
+    expect(mr.reviewerNames).toEqual { 'r1' }
+  end)
+end)
+
+suite.describe('writes', function()
+  suite.it('keeps existing reviewers when adding', function()
+    local c, fake = client { { method = 'PUT', pattern = '/merge_requests/7$', status = 200, body = {} } }
+    local mr = assert(gitlab.parseMergeRequest(fakes.mr(7, '2026-12-09T09:00:00Z', { reviewers = { { id = 55, username = 'r1' } } })))
+    local ok = c:addReviewers(mr, { 66, 55 })
+    expect(ok).toBe(true)
+    expect(json.encodeTable(fake.requests[1].json)).toBe '{"reviewer_ids":[55,66]}'
+  end)
+
+  suite.it('notices when GitLab silently drops a reviewer', function()
+    local answer = fakes.mr(7, '2026-12-09T09:00:00Z', { reviewers = { { id = 55, username = 'r1' } } })
+    local c = client { { method = 'PUT', pattern = '/merge_requests/7$', status = 200, body = answer } }
+    local mr = assert(gitlab.parseMergeRequest(fakes.mr(7, '2026-12-09T09:00:00Z')))
+    local ok, err = c:addReviewers(mr, { 66 })
+    expect(ok).toBe(false)
+    expect(err).toBe 'reviewerRejected'
+  end)
+
+  suite.it('looks a user up once', function()
+    local c, fake = client { { method = 'GET', pattern = '/users%?username=alice', status = 200, body = { { id = 123, username = 'alice' } } } }
+    expect((c:userId 'alice')).toBe(123)
+    expect((c:userId 'Alice')).toBe(123)
+    expect(#fake.requests).toBe(1)
+  end)
+
+  suite.it('reads access levels, a non-member as 0, and caches them for an hour', function()
+    local clock = 1000
+    local fake = fakes.new {
+      { method = 'GET', pattern = '/members/all/7$', status = 200, body = { id = 7, access_level = 40 } },
+      { method = 'GET', pattern = '/members/all/8$', status = 404, body = {} },
+    }
+    local c = gitlab.new(fake.transport, 'https://gitlab.com', 'OpenMW/openmw', 'tok', function() return clock end)
+    expect((c:accessLevel(7))).toBe(40)
+    expect((c:accessLevel(8))).toBe(0)
+    expect((c:accessLevel(7))).toBe(40)
+    expect(#fake.requests).toBe(2)
+    clock += 3601
+    c:accessLevel(7)
+    expect(#fake.requests).toBe(3)
+  end)
+
+  suite.it('asks for stale MRs by last update', function()
+    local c, fake = client { { method = 'GET', pattern = '/merge_requests%?', status = 200, body = {} } }
+    c:listStale('2026-11-09T00:00:00Z', 300)
+    local url = fake.requests[1].url
+    expect(url:find('order_by=updated_at', 1, true) ~= nil).toBe(true)
+    expect(url:find('updated_before=2026-11-09T00%3A00%3A00Z', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('says unknownUser for a name GitLab does not have', function()
+    local c = client { { method = 'GET', pattern = '/users', status = 200, body = {} } }
+    local id, err = c:userId 'ghost'
+    expect(id).toBeNil()
+    expect(err).toBe 'unknownUser'
+  end)
+end)
+
+return suite
