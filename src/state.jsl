@@ -1,0 +1,106 @@
+--!strict
+local json = require '@jess/json'
+
+export type State = {
+  cursor: number,
+  seen: { [number]: number },
+  primed: boolean,
+  lastBacklog: number,
+}
+
+local M = {}
+
+M.Version = 1
+
+function M.parseTime(s: string): number?
+  local y, mo, d, h, mi, sec, rest = s:match '^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$'
+  if not y then return nil end
+  local year, month, day = tonumber(y) :: number, tonumber(mo) :: number, tonumber(d) :: number
+  local yy = if month <= 2 then year - 1 else year
+  local era = (if yy >= 0 then yy else yy - 399) // 400
+  local yoe = yy - era * 400
+  local mp = (month + 9) % 12
+  local doy = (153 * mp + 2) // 5 + day - 1
+  local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+  local days = era * 146097 + doe - 719468
+  local t = days * 86400 + (tonumber(h) :: number) * 3600 + (tonumber(mi) :: number) * 60 + (tonumber(sec) :: number)
+
+  local zone = (rest :: string):gsub('^%.%d+', '')
+  if zone == 'Z' or zone == 'z' then return t end
+  local sign, oh, om = zone:match '^([%+%-])(%d%d):(%d%d)$'
+  if not sign then return nil end
+  local offset = (tonumber(oh) :: number) * 3600 + (tonumber(om) :: number) * 60
+  return if sign == '+' then t - offset else t + offset
+end
+
+function M.formatTime(t: number): string
+  return (os.date('!%Y-%m-%dT%H:%M:%SZ', math.floor(t)) :: any) :: string
+end
+
+function M.weekday(t: number): number
+  return ((t // 86400) + 3) % 7 + 1
+end
+
+function M.nextScheduled(after: number, weekday: number, minute: number): number
+  local day = (after // 86400) * 86400
+  for i = 0, 8 do
+    local t = day + i * 86400 + minute * 60
+    if t > after and M.weekday(t) == weekday then return t end
+  end
+  error 'unreachable'
+end
+
+function M.fresh(now: number): State
+  return { cursor = now, seen = {}, primed = false, lastBacklog = now }
+end
+
+function M.encode(state: State): string
+  local seen: { { number } } = {}
+  for iid, at in state.seen do table.insert(seen, { iid, at }) end
+  table.sort(seen, function(a: { number }, b: { number }): boolean return a[1] < b[1] end)
+  return json.encodeTable { version = M.Version, cursor = state.cursor, seen = seen, primed = state.primed, lastBacklog = state.lastBacklog } .. '\n'
+end
+
+function M.decode(text: string): (State?, string?)
+  local ok, doc = pcall(function(): unknown return json.decode(text) end)
+  if not ok or type(doc) ~= 'table' then return nil, 'state file is not JSON' end
+  local t = doc :: { [string]: unknown }
+  if t.version ~= M.Version then return nil, 'state file has an unknown version' end
+  if type(t.cursor) ~= 'number' then return nil, 'state file has no cursor' end
+  local seen: { [number]: number } = {}
+  if type(t.seen) == 'table' then
+    for _, pair in t.seen :: { unknown } do
+      if type(pair) == 'table' then
+        local p = pair :: { unknown }
+        if type(p[1]) == 'number' and type(p[2]) == 'number' then seen[p[1] :: number] = p[2] :: number end
+      end
+    end
+  end
+  return {
+    cursor = t.cursor :: number,
+    seen = seen,
+    primed = t.primed == true,
+    lastBacklog = if type(t.lastBacklog) == 'number' then t.lastBacklog :: number else t.cursor :: number,
+  }, nil
+end
+
+function M.load(path: string, now: number): State
+  local fs = require '@dream/fs'
+  local text, message, kind = fs.readFileString(path)
+  if not text then
+    if kind == 'notFound' then return M.fresh(now) end
+    error(`state: cannot read {path}: {kind or message}`, 0)
+  end
+  local state, why = M.decode(text)
+  if not state then error(`state: {path}: {why}`, 0) end
+  return state
+end
+
+function M.save(path: string, state: State): (boolean, string?)
+  local fs = require '@dream/fs'
+  local n, _message, kind = fs.writeFile(path, M.encode(state), { atomic = true, createParents = true, mode = 384 })
+  if not n then return false, kind or 'other' end
+  return true, nil
+end
+
+return M
